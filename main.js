@@ -6,6 +6,7 @@ const native = require("./native"); // koffiによるuser32.dll直接呼び出�
 const nativeSnap = require("./native-snap"); // 画面分割（スナップ）専用のkoffi実装。失敗時はPowerShell方式にフォールバック
 const { createMicManager, defaultSpawn } = require("./mic-manager"); // マイクを「すべて列挙して1台ずつ」操作する（COMは専用スレッドで実行。固まっても本体は止まらない）
 const micCore = require("./mic-core");
+const micRecords = require("./mic-records"); // 「マイクの記録」と「ミュート解除の予約」の保存内容のルール
 const nativeAudio = require("./native-audio"); // マイク／スピーカーのミュート専用のkoffi実装（同じkoffi）。失敗時はPowerShell方式にフォールバック
 const updater = require("./updater"); // 自動アップデート（GitHub Releases）。開発中や読み込み失敗時は何もしない
 const { createRemote, makePassRecord, resetPassState, PASS_RE } = require("./remote"); // Launch-0（スマホ操作）の通信。ボタンIDだけを受け取る
@@ -25,22 +26,146 @@ let launch0ExecRestore = null;
 
 const ICON_SCRIPT_PATH = path.join(__dirname, "scripts", "get-icon.ps1");
 
+// ---- マイクの記録・ミュート解除の予約（専用のファイル。バックアップには含めない）----
+// 記録：つながったことのあるマイクの、名前・最後のミュート状態・最後に接続を確認した日時（180日、最大50台）。
+// 予約：つながっていないマイクのボタンを消したときなどに付ける印。次につながったとき、ミュートが残っていれば解除する。
+const MIC_RECORDS_PATH = path.join(app.getPath("userData"), "mic-records.json");
+let micStore = null;
+let micStoreTimer = null;
+let micStoreLastSave = 0;
+function loadMicStore() {
+  if (micStore) return micStore;
+  try { micStore = micRecords.sanitizeStore(JSON.parse(fs.readFileSync(MIC_RECORDS_PATH, "utf-8"))); } catch (e) { micStore = micRecords.emptyStore(); }
+  try { micRecords.expire(micStore, Date.now()); } catch (e) { /* 無視 */ }
+  return micStore;
+}
+function saveMicStoreNow() {
+  if (micStoreTimer) { clearTimeout(micStoreTimer); micStoreTimer = null; }
+  if (!micStore) return;
+  try {
+    const tmp = MIC_RECORDS_PATH + ".tmp";
+    fs.writeFileSync(tmp, JSON.stringify(micStore), "utf-8");
+    fs.renameSync(tmp, MIC_RECORDS_PATH);
+    micStoreLastSave = Date.now();
+  } catch (e) { /* 保存できなくても、動作は続ける */ }
+}
+function scheduleMicStoreSave() {
+  if (micStoreTimer) return;
+  micStoreTimer = setTimeout(saveMicStoreNow, 1000);
+}
+// 管理役（mic-manager）に渡す、記録・予約の入れ物
+const micRecordsAdapter = {
+  observe(devices, nowMs) {
+    const st = loadMicStore();
+    const r = micRecords.observe(st, devices, nowMs, micCore.isActive);
+    micRecords.expire(st, nowMs);
+    if (r.changed) scheduleMicStoreSave();
+    else if (r.touched && nowMs - micStoreLastSave >= micRecords.SAVE_INTERVAL_MS) scheduleMicStoreSave(); // 日時だけが変わったときは、間をあけて保存する
+  },
+  reservedIds() { return micRecords.reservedList(loadMicStore()).map((r) => r.id); },
+  clearReserved(ids) {
+    const st = loadMicStore();
+    let changed = false;
+    for (const id of Array.isArray(ids) ? ids : []) { if (micRecords.clearReservation(st, id)) changed = true; }
+    if (changed) { scheduleMicStoreSave(); setTimeout(() => applyMicConfig(loadTiles()), 800); } // 予約が無くなると、マイクの確認が要らなくなることがある
+  },
+  list() { return loadMicStore().records.map((r) => ({ id: r.id, name: r.name })); },
+};
+
 // ---- マイク（録音デバイス）の管理役 ----
 // 配布版では、ワーカーのファイルは app.asar の外（app.asar.unpacked）に出してある（package.json の asarUnpack）。
 const MIC_WORKER_PATH = path.join(__dirname, "mic-worker.js").replace("app.asar" + path.sep, "app.asar.unpacked" + path.sep);
 const micManager = createMicManager({
   spawn: defaultSpawn(MIC_WORKER_PATH),
+  records: micRecordsAdapter,
   // 状態が変わったら、すべてのウィンドウに知らせる（画面はこれを受けて、その場で表示を更新する）
-  onChange: () => { for (const w of allAppWindows()) { try { w.webContents.send("mic:changed"); } catch (e) { /* 無視 */ } } },
+  onChange: () => { for (const w of allAppWindows()) { try { w.webContents.send("mic:changed"); } catch (e) { /* 無視 */ } } try { if (micRecordsWindow && !micRecordsWindow.isDestroyed()) micRecordsWindow.webContents.send("micRecords:changed"); } catch (e) { /* 無視 */ } },
+  // 起動したとき・つながったときに、ミュートを自動で解除したら知らせる
+  onAutoUnmute: (info) => notifyMicAutoUnmute(info),
 });
-// タイル設定から、マイクの定期確認が必要か・「接続した時に自動でミュート」の対象を決めて、管理役に伝える
-function applyMicConfig(tiles) {
+// マイク名を並べる（3台まで。それ以上は「ほかN台」）
+function micNamesText(names) {
+  const list = (Array.isArray(names) ? names : []).filter(Boolean);
+  if (list.length <= 3) return list.join("、");
+  return list.slice(0, 3).join("、") + " ほか" + (list.length - 3) + "台";
+}
+// 自動でミュートを解除したことを知らせる：①Windowsの通知　②開いている画面の中　③トレイアイコンの説明（次の出来事まで残る）。
+// 通知のON/OFF（起動時・つながったとき）は、①と②だけに効く。③は、OFFでも残す。解除そのものは、OFFでも行う。
+function notifyMicAutoUnmute(info) {
+  try {
+    const names = (info && Array.isArray(info.devices) ? info.devices : []).map((d) => d && d.name).filter(Boolean);
+    if (!names.length) return;
+    const text = "Launch-Kに紐づけているマイク（" + micNamesText(names) + "）のミュートを解除しました";
+    try {
+      const t = new Date();
+      const hhmm = String(t.getHours()).padStart(2, "0") + ":" + String(t.getMinutes()).padStart(2, "0");
+      if (tray && !tray.isDestroyed()) tray.setToolTip(("Launch-K\n" + hhmm + " " + micNamesText(names) + "のミュートを解除しました").slice(0, 120));
+    } catch (e) { /* 無視 */ }
+    const s = loadSettings();
+    const on = info.reason === "startup" ? s.micNotifyOnStart !== false : s.micNotifyOnConnect !== false;
+    if (!on) return;
+    try { if (tray && !tray.isDestroyed()) tray.displayBalloon({ title: "Launch-K", content: text.slice(0, 240) }); } catch (e) { /* 無視 */ } // Windowsの通知は、長すぎると切れるため
+    for (const w of allAppWindows()) { try { if (w.isVisible()) w.webContents.send("mic:notice", text); } catch (e) { /* 無視 */ } }
+  } catch (e) { /* 通知の失敗で、他の機能を止めない */ }
+}
+// タイル設定から、マイクの定期確認が必要か・ボタンにひもづくマイクを決めて、管理役に伝える
+// （マイクのボタンがあるとき、または、解除の予約が残っているとき、定期確認を動かす）
+// 画面（メイン・別画面・マイクの記録など）が見えているか。見えているときだけ、マイクの確認を約1秒おきにする
+function micWindowsVisible() {
+  try { return allAppWindows().some((w) => w && !w.isDestroyed() && w.isVisible() && !w.isMinimized()); } catch (e) { return false; }
+}
+let micSpeedTimer = null;
+function updateMicPollSpeed() {
+  if (micSpeedTimer) return;
+  micSpeedTimer = setTimeout(() => { micSpeedTimer = null; try { applyMicConfig(loadTiles()); } catch (e) { /* 無視 */ } }, 300);
+}
+let micNeeded = false; // マイクの確認が動いているか（マイクのボタンか、解除の予約があるとき）。動いていないときは、終了・更新でマイクに触らない
+function applyMicConfig(tiles, flags) {
   try {
     const list = Array.isArray(tiles) ? tiles : [];
-    const needed = process.platform === "win32" && list.some((t) => t && (t.type === "mic" || t.type === "micdev"));
-    const autoMuteIds = list.filter((t) => t && t.type === "micdev" && t.autoMute === true && typeof t.micDeviceId === "string" && t.micDeviceId).map((t) => t.micDeviceId);
-    micManager.configure({ needed, autoMuteIds });
+    const spec = micCore.micSpecOf(list);
+    const hasMicTile = list.some((t) => t && (t.type === "mic" || t.type === "micdev")) || spec.allGroups.length > 0;
+    let reserved = 0;
+    try { reserved = micRecords.reservedList(loadMicStore()).length; } catch (e) { reserved = 0; }
+    const needed = process.platform === "win32" && (hasMicTile || reserved > 0);
+    micNeeded = needed;
+    micManager.configure({ needed, boundIds: spec.ids, boundGroups: spec.allGroups, startup: !!(flags && flags.startup), idle: needed && !hasMicTile, fast: micWindowsVisible() });
   } catch (e) { /* マイク設定の失敗で、他の機能を止めない */ }
+}
+// 「マイク（すべてまとめて）」ボタンは廃止した。保存してあるものを、「マイク（1台ずつ）」のマイク未選択（グレー表示）に変える。
+// 名前・アイコン・ショートカットキー・場所は残す。変えたことの案内は、画面が見えたときに、1回だけ出す。
+function migrateLegacyAllMic() {
+  try {
+    const conv = micCore.convertLegacyAllMic(loadTiles());
+    if (!conv.changed) return;
+    saveTiles(conv.tiles);
+    noteLegacyAllMic({ tiles: conv.convertedTiles, subs: conv.removedSubs, multi: conv.multiNames });
+  } catch (e) { /* 変換できなくても、起動は続ける（保存のときにも、もう一度変える） */ }
+}
+function noteLegacyAllMic(info) {
+  try {
+    if (!info || (!info.tiles && !info.subs)) return;
+    const st = loadMicStore();
+    const prev = st.ui.legacyAllNotice || { tiles: 0, subs: 0, multi: [] };
+    st.ui.legacyAllNotice = { tiles: prev.tiles + (info.tiles || 0), subs: prev.subs + (info.subs || 0), multi: prev.multi.concat(info.multi || []).slice(0, 8) };
+    saveMicStoreNow();
+  } catch (e) { /* 無視 */ }
+}
+function withTimeout(promise, ms, fallback) {
+  return new Promise((resolve) => {
+    const t = setTimeout(() => resolve(fallback), ms);
+    Promise.resolve(promise).then((v) => { clearTimeout(t); resolve(v); }, () => { clearTimeout(t); resolve(fallback); });
+  });
+}
+
+// ---- 起動する相手に「前面に出てよい」許可を渡す ----
+// ボタンでアプリ・ファイル・リンク・メモを開くとき、起動を頼む直前に呼ぶ。許可がないと、すでに動いている相手
+// （Edge・エクスプローラー・メモなど）が、後ろに出たりタスクバーが点滅するだけになることがある。
+// 許可は次のユーザー入力まで有効。使えない環境・失敗しても、起動そのものには影響させない。
+function allowForegroundForLaunch() {
+  try {
+    if (process.platform === "win32" && native.available && typeof native.allowSetForegroundAny === "function") native.allowSetForegroundAny();
+  } catch (e) { /* 失敗しても、起動は続ける */ }
 }
 
 const CONFIG_PATH = path.join(app.getPath("userData"), "tiles.json");
@@ -57,7 +182,12 @@ const DEFAULT_SETTINGS = {
   pageLocks: [], // 画面（ページ）ごとの「常に最前面」。画面番号順のtrue/false
   launchAtLogin: false,
   showShadows: true,
+  micNotifyOnStart: true,    // 起動時にマイクのミュートを自動で解除したときの通知（Windowsの通知・画面の中）
+  micNotifyOnConnect: true,  // マイクがつながったときに、ミュートを自動で解除したときの通知
 };
+// 新しくインストールしたか（設定もボタンの保存も、まだ無い）。このときだけ、「Windows起動時に自動起動」を初期でONにする。
+// すでに使っている人の設定は、変えない。
+const FIRST_RUN = !fs.existsSync(SETTINGS_PATH) && !fs.existsSync(CONFIG_PATH);
 
 let mainWindow = null;
 // ページ2以降を「別画面」として開いたときのウィンドウを保持するマップ（key: pageIndex）。
@@ -102,12 +232,12 @@ function allAppWindows() {
 }
 // 自アプリの全ウィンドウのネイティブハンドル（Launch-0を含む）。分割・フォーカスの対象から除外するために使う。
 function ownNativeHandles() {
-  return [mainWindow, timerWindow, guideWindow, setupGuideWindow, shortcutsWindow, tooltipWindow, launch0Window, ...pageWindows.values()]
+  return [mainWindow, timerWindow, guideWindow, setupGuideWindow, shortcutsWindow, micRecordsWindow, tooltipWindow, launch0Window, ...pageWindows.values()]
     .map(getNativeHwnd)
     .filter((h) => h !== null);
 }
 function isOwnWindowHwnd(hwnd) {
-  return [mainWindow, timerWindow, guideWindow, setupGuideWindow, shortcutsWindow, tooltipWindow, launch0Window, ...pageWindows.values()]
+  return [mainWindow, timerWindow, guideWindow, setupGuideWindow, shortcutsWindow, micRecordsWindow, tooltipWindow, launch0Window, ...pageWindows.values()]
     .map(getNativeHwnd)
     .some((h) => h !== null && h === hwnd);
 }
@@ -483,7 +613,7 @@ function loadSettings() {
     merged.buttonShape = "square"; // ボタンの形は四角のみに固定（過去の「丸」設定を上書き）
     return merged;
   } catch (e) {
-    return { ...DEFAULT_SETTINGS };
+    return { ...DEFAULT_SETTINGS, launchAtLogin: FIRST_RUN };
   }
 }
 function saveSettings(settings) {
@@ -534,14 +664,22 @@ function createWindow() {
   win.loadFile("index.html");
   mainWindow = win;
 
+  // ×：ウィンドウを隠すだけで、Launch-Kはトレイに残る。ボタンにひもづく接続中のマイクがミュート中なら、先に確認する。
   win.on("close", (event) => {
-    if (!app.isQuitting) {
-      event.preventDefault();
-      win.hide();
-    }
+    if (app.isQuitting) return;
+    event.preventDefault();
+    if (closeAskBusy) return;
+    let muted = null;
+    try { muted = process.platform === "win32" && micNeeded ? micManager.boundMutedNow() : null; } catch (e) { muted = null; } // 読めないときは、聞かずに隠す
+    if (muted && !muted.length) closeAskedSignature = ""; // ミュート中のマイクが無くなったら、「聞かない」の記憶もやめる
+    if (!muted || !muted.length || closeAskedSignature === micMutedSignature(muted)) { win.hide(); return; }
+    closeAskBusy = true;
+    askMuteBeforeClose(win, muted).catch(() => { try { win.hide(); } catch (e) { /* 無視 */ } }).finally(() => { closeAskBusy = false; });
   });
-  win.on("hide", () => hideTooltip(true));
-  win.on("minimize", () => hideTooltip(true));
+  win.on("hide", () => { hideTooltip(true); updateMicPollSpeed(); });
+  win.on("show", updateMicPollSpeed);
+  win.on("restore", updateMicPollSpeed);
+  win.on("minimize", () => { hideTooltip(true); updateMicPollSpeed(); });
   win.on("closed", () => {
     if (mainWindow === win) mainWindow = null;
     if (tooltipWindow && !tooltipWindow.isDestroyed()) tooltipWindow.destroy();
@@ -613,8 +751,10 @@ function openPageWindow(pageIndex) {
     scheduleLockReassertBurst();
   });
   win.on("focus", handleAnyWindowFocus);
-  win.on("hide", () => hideTooltip(true));
-  win.on("minimize", () => hideTooltip(true));
+  win.on("hide", () => { hideTooltip(true); updateMicPollSpeed(); });
+  win.on("show", updateMicPollSpeed);
+  win.on("restore", updateMicPollSpeed);
+  win.on("minimize", () => { hideTooltip(true); updateMicPollSpeed(); });
   // 画面の削除で番号が繰り上がると、このウィンドウのキー(idx)が変わることがあるため、
   // 番号ではなくウィンドウ自体で探して外す。
   win.on("closed", () => {
@@ -663,6 +803,7 @@ ipcMain.handle("pages:remove", (event, pageIndex) => {
   s.pageCount = count - 1;
   saveTiles(tiles);
   saveSettings(s);
+  applyMicConfig(tiles); // 消した画面にマイクのボタンがあったとき、マイクの確認の設定も更新する（他の保存と同じ）
 
   // 開いている別画面ウィンドウを付け替える。削除した画面のウィンドウは閉じ、
   // それより後ろの画面は番号を1つ下げて開き直す（新しい番号の内容で読み込み直す）。
@@ -708,6 +849,10 @@ async function prepareQuitForUpdate() {
   const note = (...args) => { try { updater.log("prepareQuit:", ...args); } catch (e) { /* ログ失敗は無視 */ } };
   app.isQuitting = true;
   note("isQuitting = true");
+  // 更新の再起動は、ご自分で選んだ操作なので、確認なしで、ボタンにひもづくマイクのミュートを解除する（最大3秒。インストーラーの起動を遅らせすぎない）
+  try {
+    if (process.platform === "win32" && micNeeded) { const r = await withTimeout(micManager.unmuteBound(), 3000, null); note("mic unmute before update:", r ? (r.ok ? "ok" : "failed") : "timeout"); }
+  } catch (e) { note("mic unmute failed:", String(e && e.message)); }
   try { unregisterAllHotkeys(); note("global shortcuts released"); } catch (e) { note("release shortcuts failed:", String(e && e.message)); }
   try { killMultiPsSession("update"); note("PowerShell session closed"); } catch (e) { note("close PowerShell failed:", String(e && e.message)); }
   try {
@@ -717,7 +862,7 @@ async function prepareQuitForUpdate() {
   } catch (e) { note("remove tray failed:", String(e && e.message)); }
   let destroyed = 0;
   try { if (remote) remote.shutdown("app-quit"); note("remote stopped"); } catch (e) { /* 無視 */ }
-  const wins = [mainWindow, timerWindow, guideWindow, setupGuideWindow, shortcutsWindow, tooltipWindow, launch0Window, ...pageWindows.values()];
+  const wins = [mainWindow, timerWindow, guideWindow, setupGuideWindow, shortcutsWindow, micRecordsWindow, tooltipWindow, launch0Window, ...pageWindows.values()];
   for (const w of wins) {
     try {
       if (w && !w.isDestroyed()) { w.destroy(); destroyed++; }
@@ -739,6 +884,72 @@ async function prepareQuitForUpdate() {
   }
   await waitMs(500); // OS側のファイルの解放が反映されるまでの少しの余裕
   note("finished (waited", Date.now() - startedAt, "ms)");
+}
+
+// ウィンドウの×（トレイに隠すだけ）のときの確認。トレイの「終了」の確認と、似た文面にする。
+//   ・「ミュートのまま閉じる」と答えたら、同じミュート中のマイクの組み合わせのままの間は、もう聞かない（毎回聞かれないように）。
+let closeAskBusy = false;
+let closeAskedSignature = "";
+function micMutedSignature(muted) { return muted.map((d) => d.id).sort().join("|"); }
+async function askMuteBeforeClose(win, muted) {
+  const opts = {
+    type: "question",
+    title: "Launch-Kのウィンドウを閉じる",
+    message: "Launch-Kのウィンドウを閉じます\n（Launch-Kはタスクトレイに残ります）。", // 狭い画面でも読みやすいように、改行する
+    detail: "解除されるマイク：" + micNamesText(muted.map((d) => d.name)) + "（ミュート中）",
+    buttons: ["解除して閉じる", "ミュートのまま閉じる", "やめる"],
+    defaultId: 2, // Enterでは「やめる」
+    cancelId: 2,
+    noLink: true,
+  };
+  // ロック中（常に最前面）の画面の裏に、確認が隠れないように、その画面を親にして、最前面の層に引き上げて出す（ほかのダイアログと同じ）。
+  // 隠れると、答えを待ち続けて、×を何度押しても反応しなくなる。
+  const res = await runDialogOnTop(win, (w) => (w ? dialog.showMessageBox(w, opts) : dialog.showMessageBox(opts)));
+  if (res.response === 2) return; // やめる：閉じない
+  if (res.response === 0) {
+    await withTimeout(micManager.unmuteBound(), 3500, null); // 解除できなくても、閉じる（トレイに残るので、あとで戻せる）
+    closeAskedSignature = "";
+  } else {
+    closeAskedSignature = micMutedSignature(muted); // ミュートのまま：同じ状態のあいだは、聞かない
+  }
+  if (win && !win.isDestroyed()) win.hide();
+}
+
+// トレイの「終了」：ボタンにひもづくマイクがミュート中なら、確認して、解除してから終了する。
+// （Windowsのシャットダウン・強制終了では、ここを通らない。その場合は、次に起動したときに、自動で解除する）
+let quitRequested = false;
+async function requestQuitFromTray() {
+  if (quitRequested) return;
+  quitRequested = true;
+  try {
+    if (process.platform === "win32" && micNeeded) { // マイクのボタンも予約も無いときは、マイクに触らない
+      const plan = await withTimeout(micManager.exitPlan(), 3000, null);
+      if (plan && plan.ok && (plan.muted.length || plan.notConnected.length)) {
+        const lines = [];
+        if (plan.muted.length) lines.push("解除されるマイク：" + micNamesText(plan.muted.map((d) => d.name)) + "（ミュート中）");
+        if (plan.notConnected.length) lines.push("接続されていないため、いまは解除できないマイク：" + micNamesText(plan.notConnected.map((d) => d.name)) + "\n（Launch-Kがミュートしたものです。次につないだとき、Launch-Kが動いていれば解除します）");
+        const hasMuted = plan.muted.length > 0;
+        const opts = {
+          type: "question",
+          title: "Launch-Kを終了",
+          message: "Launch-Kを終了します。",
+          detail: lines.join("\n\n"),
+          buttons: hasMuted ? ["解除して終了", "やめる"] : ["終了する", "やめる"],
+          defaultId: 1, // Enterでは「やめる」
+          cancelId: 1,
+          noLink: true,
+        };
+        // 画面が見えているときは、その画面を親にして、最前面の層に引き上げて出す（ロック中の画面の裏に隠れて、終了が押せなくならないように）。
+        // トレイにだけ残っているときは、親なしで出す。
+        const parent = mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() ? mainWindow : null;
+        const res = await runDialogOnTop(parent, (w) => (w ? dialog.showMessageBox(w, opts) : dialog.showMessageBox(opts)));
+        if (res.response !== 0) { quitRequested = false; return; }
+        if (hasMuted) await withTimeout(micManager.unmuteBound(), 3500, null); // 解除できなくても、終了は止めない（次の起動で、解除する）
+      }
+    }
+  } catch (e) { /* 確認や解除の失敗で、終了できなくならないようにする */ }
+  app.isQuitting = true;
+  app.quit();
 }
 
 function createTray() {
@@ -768,10 +979,7 @@ function createTray() {
     },
     {
       label: "終了",
-      click: () => {
-        app.isQuitting = true;
-        app.quit();
-      },
+      click: () => { requestQuitFromTray(); },
     },
   ]);
   tray.setContextMenu(menu);
@@ -822,10 +1030,12 @@ app.whenReady().then(() => {
   // 変えてしまい、「ズームインが効かない（本来の対象に反映されない）」不具合の一因になる。
   // メニューバー自体は autoHideMenuBar で元々非表示なので、完全に取り除いても支障はない。
   Menu.setApplicationMenu(null);
+  migrateLegacyAllMic(); // 廃止した「マイク（すべてまとめて）」のボタンを、画面が読み込む前に変える
   createWindow();
   registerLaunch0Hotkey(); // Ctrl+Shift+Alt+K で Launch-0 を開く
   createTray();
-  applyMicConfig(loadTiles());
+  if (FIRST_RUN && !fs.existsSync(SETTINGS_PATH)) { try { saveSettings(loadSettings()); } catch (e) { /* 無視 */ } } // 新規インストール：初期設定（自動起動ON）を保存しておく
+  applyMicConfig(loadTiles(), { startup: true }); // 起動直後に、残っているミュートを自動で解除する（最初の1回だけ）
   updater.init({
     getParentWindow: () => mainWindow,
     canShowProgressWindow: () => !remoteActive, // スマホ接続中・Launch-0を開いている間は、ゲージの窓は出さない（タスクバーの表示だけ）
@@ -844,7 +1054,7 @@ app.whenReady().then(() => {
 app.on("web-contents-created", (event, contents) => {
   contents.setWindowOpenHandler(({ url }) => {
     // 外部で開くのは、http(s) のリンクだけ（file: や独自のURL形式などを、OSにそのまま渡さない）
-    try { if (/^https?:$/i.test(new URL(url).protocol)) shell.openExternal(url); } catch (e) { /* 無効なURLは開かない */ }
+    try { if (/^https?:$/i.test(new URL(url).protocol)) { allowForegroundForLaunch(); shell.openExternal(url); } } catch (e) { /* 無効なURLは開かない */ }
     return { action: "deny" };
   });
   // 保険：現状アプリ内に外部URLへ直接遷移させる導線は無いが、万一どこかの
@@ -887,6 +1097,7 @@ app.on("window-all-closed", () => {
 });
 
 app.on("will-quit", () => {
+  try { saveMicStoreNow(); } catch (e) { /* 無視 */ }
   try { micManager.shutdown(); } catch (e) { /* 無視 */ }
   // 固まったマイク用スレッドが残っていると、終了が終わらないことがある。念のため、少し待っても終わらなければ強制終了する
   if (micManager.hasStuck()) setTimeout(() => { try { app.exit(0); } catch (e) { /* 無視 */ } }, 1500);
@@ -926,6 +1137,7 @@ ipcMain.handle("tiles:save", (event, tiles) => {
   let checked = { tiles, changed: false };
   try { if (Array.isArray(tiles)) checked = micCore.sanitizeMicTiles(tiles); } catch (e) { checked = { tiles, changed: false }; }
   tiles = checked.tiles;
+  if (checked.legacy) noteLegacyAllMic(checked.legacy); // 古い画面から「すべてまとめて」が送られてきたとき
   saveTiles(tiles);
   applyMicConfig(tiles);
   // 複数ウィンドウ（メイン＋ページ別画面）を開いているとき、変更を保存した
@@ -1018,6 +1230,7 @@ ipcMain.handle("shell:openPath", async (event, targetPath, opts) => {
   const useNative = process.platform === "win32" && native.available;
   const beforeHwnd = useNative ? native.getForegroundWindowHandle() : 0;
   // ボタンでファイル・フォルダを開くときも、ロック（常に最前面）を優先する（ロックを一時的に解いたりしない）
+  allowForegroundForLaunch(); // 開く相手が、前面に出てよいようにする
   const errorMessage = await shell.openPath(targetPath);
   if (errorMessage) return errorMessage;
   // 最大化はボタンごとの設定（ボタンの追加・編集画面で、ファイル・フォルダのボタンにだけ付ける）
@@ -1086,6 +1299,7 @@ async function focusHwndAndWait(hwnd) {
 function spawnNotepad() {
   return new Promise((resolve) => {
     try {
+      allowForegroundForLaunch();
       const child = spawn("notepad.exe", [], { detached: true, stdio: "ignore", windowsHide: false });
       child.on("error", () => resolve("メモを起動できませんでした"));
       child.unref();
@@ -1354,6 +1568,7 @@ function spawnBrowser(exePath, url, forceNewWindow) {
   return new Promise((resolve) => {
     try {
       const args = browserLaunchArgs(exePath, url, forceNewWindow);
+      allowForegroundForLaunch();
       const child = spawn(exePath, args, { detached: true, stdio: "ignore", windowsHide: false });
       child.on("error", () => resolve(false));
       child.unref();
@@ -1373,6 +1588,7 @@ async function openUrlInNewBrowserWindow(url) {
   else if (name === "firefox.exe") args = ["-new-window", url];
   if (!args) return false;
   try {
+    allowForegroundForLaunch();
     const child = spawn(exe, args, { detached: true, stdio: "ignore", windowsHide: false });
     child.on("error", () => {});
     child.unref();
@@ -1405,9 +1621,11 @@ async function runOpenExternal(url, opts) {
       // 普通のタブとして開いていたため、マルチ操作で複数ウィンドウに分割したいのに
       // 実際には同じウィンドウにタブが増えるだけ、という不具合に気づけなかった。
       // 開くこと自体は続行しつつ、原因に気づけるようトーストで知らせる。
+      allowForegroundForLaunch();
       await shell.openExternal(url);
       return "既定のブラウザを新しいウィンドウで開けなかったため、通常の方法（タブ）で開きました";
     }
+    allowForegroundForLaunch();
     await shell.openExternal(url);
     return null;
   } catch (e) {
@@ -2186,10 +2404,70 @@ ipcMain.handle("mic:toggleDevice", async (event, deviceId) => {
   const d = (r.devices || []).find((x) => x.id === deviceId);
   return { muted: !!(d && d.muted === true) };
 });
+// ボタン（またはページ）を削除する前に、ミュートのまま取り残されるマイクを調べる／解除する。解除（ミュートを外す）だけで、ミュートにはしない。
+// spec = { ids:[1台用ボタンのマイクID], allGroups:[[全マイクまとめて用の除外ID], ...], keepIds:[残るボタンが操作できるマイクID] }
+ipcMain.handle("mic:unmuteForRemoval", async (event, spec, dryRun) => {
+  if (process.platform !== "win32") return { ok: false, error: "unavailable", targets: [], failed: [] };
+  const s = spec && typeof spec === "object" ? spec : {};
+  return micManager.unmuteForRemoval({ ids: s.ids, allGroups: s.allGroups, keepIds: s.keepIds, keepGroups: s.keepGroups }, dryRun === true);
+});
+// 画面から届く「音声の機器が変わった」知らせ：すぐ読み直す（つないだ直後に、ボタンの表示・自動解除・記録に反映するため）。
+// 届かなくても、定期確認が働くので、困らない。短い間に何度も来ても、続けて読み直しすぎない。
+let micHintAt = 0;
+ipcMain.on("mic:deviceChanged", () => {
+  try {
+    if (process.platform !== "win32" || !micNeeded) return;
+    const t = Date.now();
+    if (t - micHintAt < 300) return;
+    micHintAt = t;
+    micManager.refresh().catch(() => {});
+    setTimeout(() => { micManager.refresh().catch(() => {}); }, 700); // 認識が少し遅れるマイクのための、2回目
+  } catch (e) { /* 無視 */ }
+});
 // 画面・スマホが見る「いまのマイクの状態」（管理役が2秒ごとに読んだ最新。ここでは COM を呼ばない）
-ipcMain.handle("mic:snapshot", () => micManager.snapshot());
+// ボタンを消すなどの操作が、実際に行われたあと、つながっていないマイクを「ミュート解除の予約」に入れる。
+// （つながっていない間は、ミュートを読むことも解除することもできない。次につながったとき、ミュートが残っていれば解除する）
+ipcMain.handle("mic:reserve", (event, items) => {
+  const list = (Array.isArray(items) ? items : []).slice(0, 64)
+    .filter((x) => x && typeof x === "object" && micRecords.isSafeId(x.id))
+    .map((x) => ({ id: x.id, name: typeof x.name === "string" ? x.name : "" }));
+  // いま接続中のマイクは、予約しない（つながる瞬間を待つ必要がないため）
+  let activeIds = new Set();
+  try { activeIds = new Set(micManager.snapshot().devices.filter(micCore.isActive).map((d) => d.id)); } catch (e) { activeIds = new Set(); }
+  const targets = list.filter((x) => !activeIds.has(x.id));
+  if (!targets.length) return { ok: true, added: [] };
+  const st = loadMicStore();
+  const added = micRecords.reserve(st, targets, Date.now());
+  scheduleMicStoreSave();
+  applyMicConfig(loadTiles()); // 予約があると、マイクの確認を続ける
+  return { ok: true, added };
+});
+// 「マイク（すべてまとめて）」を廃止したことの案内：画面が見えているときに、1回だけ取り出す（取り出したら、消える）
+ipcMain.handle("micLegacyNotice:take", () => {
+  const st = loadMicStore();
+  const n = st.ui.legacyAllNotice || null;
+  if (n) { st.ui.legacyAllNotice = null; saveMicStoreNow(); }
+  return { ok: true, notice: n };
+});
+// 最初のマイクボタンを保存するときの注意書き：確認済みか（このPCの専用ファイルに保存。バックアップには含めない）
+ipcMain.handle("micConsent:get", () => ({ ok: true, consented: loadMicStore().ui.consent >= micRecords.CONSENT_VERSION }));
+ipcMain.handle("micConsent:set", () => {
+  const st = loadMicStore();
+  st.ui.consent = micRecords.CONSENT_VERSION;
+  saveMicStoreNow();
+  return { ok: true };
+});
+// 切断中のボタンの絵のために、つながっていた最後のミュートの状態（記録から）を添えて渡す
+function micSnapshotWithLast(v) {
+  try {
+    const last = {};
+    for (const r of loadMicStore().records) { if (r.lastMuted === true || r.lastMuted === false) last[r.id] = r.lastMuted; }
+    return Object.assign({}, v, { lastMuted: last });
+  } catch (e) { return v; }
+}
+ipcMain.handle("mic:snapshot", () => micSnapshotWithLast(micManager.snapshot()));
 // 設定画面で一覧を出す直前などに、最新を読み直す
-ipcMain.handle("mic:refresh", async () => { try { return await micManager.refresh(); } catch (e) { return micManager.snapshot(); } });
+ipcMain.handle("mic:refresh", async () => { try { return micSnapshotWithLast(await micManager.refresh()); } catch (e) { return micSnapshotWithLast(micManager.snapshot()); } });
 
 // スピーカーとマイクの「いまの実際のミュート状態」を返す。分からないものは null。
 // 例）{ speaker: true, mic: false }
@@ -2502,8 +2780,122 @@ ipcMain.handle("shortcuts:getData", () => {
 ipcMain.on("shortcuts:setAlwaysOnTop", (event, val) => {
   if (shortcutsWindow && !shortcutsWindow.isDestroyed()) shortcutsWindow.setAlwaysOnTop(!!val, "screen-saver");
 });
+ipcMain.on("shortcuts:minimize", () => {
+  if (shortcutsWindow && !shortcutsWindow.isDestroyed()) shortcutsWindow.minimize();
+});
 ipcMain.on("shortcuts:close", () => {
   if (shortcutsWindow && !shortcutsWindow.isDestroyed()) shortcutsWindow.close();
+});
+
+// ---- マイクの記録（一覧を見て、予約の取り消しなどができる別ウィンドウ）----
+let micRecordsWindow = null;
+function createOrShowMicRecordsWindow() {
+  if (remoteActive) return;
+  if (micRecordsWindow && !micRecordsWindow.isDestroyed()) {
+    micRecordsWindow.show();
+    micRecordsWindow.focus();
+    return;
+  }
+  micRecordsWindow = new BrowserWindow({
+    width: 820,
+    height: 640,
+    minWidth: 640, // これより狭いと、右の列（保存の残り・操作ボタン）が見切れる
+    minHeight: 360,
+    resizable: true,
+    minimizable: true,
+    maximizable: false,
+    fullscreenable: false,
+    alwaysOnTop: false,
+    frame: false,
+    show: false,
+    title: "マイクの記録",
+    icon: process.platform === "win32" ? path.join(__dirname, "assets", "icon.ico") : undefined,
+    webPreferences: {
+      preload: path.join(__dirname, "mic-records-preload.js"),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+  micRecordsWindow.setMenuBarVisibility(false);
+  micRecordsWindow.loadFile("mic-records.html");
+  micRecordsWindow.once("ready-to-show", () => { if (micRecordsWindow && !micRecordsWindow.isDestroyed()) micRecordsWindow.show(); });
+  micRecordsWindow.on("closed", () => { micRecordsWindow = null; updateMicPollSpeed(); });
+  micRecordsWindow.on("show", updateMicPollSpeed);
+  micRecordsWindow.on("hide", updateMicPollSpeed);
+  micRecordsWindow.on("minimize", updateMicPollSpeed);
+  micRecordsWindow.on("restore", updateMicPollSpeed);
+}
+// 画面に出す一覧を作る（読むだけ）。接続中かどうかは、いまの読み取りで、最後の状態は、記録から。
+function buildMicRecordsData() {
+  const now = Date.now();
+  const st = loadMicStore();
+  try { if (micRecords.expire(st, now).length) scheduleMicStoreSave(); } catch (e) { /* 無視 */ }
+  const snap = micManager.snapshot();
+  const liveOk = !!(snap && snap.ok && !snap.stale);
+  const live = new Map((snap && Array.isArray(snap.devices) ? snap.devices : []).filter(micCore.isActive).map((d) => [d.id, d]));
+  const tiles = loadTiles();
+  const settings = loadSettings();
+  const pageCount = Math.max(1, Math.min(6, Number(settings && settings.pageCount) || 1));
+  const rows = st.records.map((r) => {
+    const d = live.get(r.id);
+    const connected = liveOk ? !!d : null; // null＝いまは読めていない（不明）
+    const muted = d && liveOk ? (d.muted === true ? true : d.muted === false ? false : null) : r.lastMuted;
+    const bindings = [];
+    for (const t of Array.isArray(tiles) ? tiles : []) {
+      if (!t || typeof t !== "object") continue;
+      const page = (Number(t.pageIndex) || 0) + 1;
+      const label = String(t.name || "（名前なし）").slice(0, 60);
+      const visit = (x, inSub) => {
+        if (!x || typeof x !== "object") return;
+        if (x.type === "micdev" && !inSub && x.micDeviceId === r.id) bindings.push({ page, tile: label, kind: "one", excluded: false });
+        else if (x.type === "mic") bindings.push({ page, tile: label + (inSub ? "（マルチ操作）" : ""), kind: "all", excluded: Array.isArray(x.micExcludeIds) && x.micExcludeIds.includes(r.id) });
+      };
+      visit(t, false);
+      if (Array.isArray(t.subActions)) t.subActions.forEach((x) => visit(x, true));
+    }
+    return { id: r.id, name: r.name, connected, muted, lastSeen: r.lastSeen, remainingDays: micRecords.remainingDays(r, now), reserved: r.reserved === true, bindings };
+  });
+  const rank = (x) => (x.connected === true ? 0 : 1);
+  rows.sort((a, b) => rank(a) - rank(b) || (b.lastSeen || 0) - (a.lastSeen || 0));
+  return { ok: true, now, pageCount, liveOk, rows, guideOpen: st.ui.guideOpen !== false };
+}
+function micRecordsChanged() {
+  scheduleMicStoreSave();
+  applyMicConfig(loadTiles()); // 予約が増減すると、マイクの確認が要るかどうかも変わる
+}
+ipcMain.handle("micRecords:open", () => { createOrShowMicRecordsWindow(); return true; });
+ipcMain.handle("micRecords:get", () => { try { return buildMicRecordsData(); } catch (e) { return { ok: false, rows: [] }; } });
+ipcMain.handle("micRecords:remove", (event, id) => {
+  if (!micRecords.isSafeId(id)) return { ok: false };
+  const ok = micRecords.removeRecord(loadMicStore(), id);
+  if (ok) micRecordsChanged();
+  return { ok };
+});
+ipcMain.handle("micRecords:cancelReserve", (event, id) => {
+  if (!micRecords.isSafeId(id)) return { ok: false };
+  const ok = micRecords.cancelReservation(loadMicStore(), id);
+  if (ok) micRecordsChanged();
+  return { ok };
+});
+ipcMain.handle("micRecords:extend", (event, id) => {
+  if (!micRecords.isSafeId(id)) return { ok: false };
+  const ok = micRecords.extend(loadMicStore(), id, Date.now());
+  if (ok) scheduleMicStoreSave();
+  return { ok };
+});
+ipcMain.handle("micRecords:setGuideOpen", (event, open) => {
+  loadMicStore().ui.guideOpen = open !== false;
+  scheduleMicStoreSave();
+  return { ok: true };
+});
+ipcMain.on("micRecords:setAlwaysOnTop", (event, val) => {
+  if (micRecordsWindow && !micRecordsWindow.isDestroyed()) micRecordsWindow.setAlwaysOnTop(!!val, "screen-saver");
+});
+ipcMain.on("micRecords:minimize", () => {
+  if (micRecordsWindow && !micRecordsWindow.isDestroyed()) micRecordsWindow.minimize();
+});
+ipcMain.on("micRecords:close", () => {
+  if (micRecordsWindow && !micRecordsWindow.isDestroyed()) micRecordsWindow.close();
 });
 
 // ---- フォルダ選択ダイアログ ----
@@ -2583,7 +2975,7 @@ function openLaunch0() {
   } catch (e) { /* 既定の大きさのまま */ }
   // 他の画面をすべて閉じる（画面1はトレイに隠すだけ。終了後に再表示する）
   for (const w of [...pageWindows.values()]) { try { if (w && !w.isDestroyed()) w.close(); } catch (e) { /* 無視 */ } }
-  for (const w of [timerWindow, guideWindow, setupGuideWindow, shortcutsWindow]) { try { if (w && !w.isDestroyed()) w.close(); } catch (e) { /* 無視 */ } }
+  for (const w of [timerWindow, guideWindow, setupGuideWindow, shortcutsWindow, micRecordsWindow]) { try { if (w && !w.isDestroyed()) w.close(); } catch (e) { /* 無視 */ } }
   try { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.hide(); } catch (e) { /* 無視 */ }
 
   const win = new BrowserWindow({
@@ -2913,8 +3305,9 @@ ipcMain.on("remote:pushState", (event, state) => {
   for (const k of Object.keys(state)) {
     if (n >= 256) break;
     if (/^snd:[A-Za-z0-9_-]{1,64}$/.test(k) && typeof state[k] === "boolean") { out[k] = state[k]; n += 1; }
-    // マイクは、true/false のほかに、決まった6つの文字（muted / open / partial / unknown / none / unselected）だけ通す
-    else if (/^mic:[A-Za-z0-9_-]{1,64}$/.test(k) && (typeof state[k] === "boolean" || state[k] === "muted" || state[k] === "open" || state[k] === "partial" || state[k] === "unknown" || state[k] === "none" || state[k] === "unselected")) { out[k] = state[k]; n += 1; }
+    // マイクは、true/false のほかに、決まった7つの文字（muted / open / partial / unknown / none / none_muted＝つながっていない・最後はミュート中 / unselected）だけ通す。
+    // ※ launch0.js の l0MicWire が出す文字を増やしたときは、ここにも足す（足し忘れると、スマホに届かない。tools/mic-wiring-selftest.js が確かめる）
+    else if (/^mic:[A-Za-z0-9_-]{1,64}$/.test(k) && (typeof state[k] === "boolean" || state[k] === "muted" || state[k] === "open" || state[k] === "partial" || state[k] === "unknown" || state[k] === "none" || state[k] === "none_muted" || state[k] === "unselected")) { out[k] = state[k]; n += 1; }
   }
   remote.pushState(out);
 });
@@ -3122,7 +3515,7 @@ ipcMain.handle("capture:screen", async (event, kind) => {
     const [cw, ch] = refWin ? refWin.getContentSize() : [960, 680];
     aspect = ch > 0 ? cw / ch : 960 / 680;
   }
-  const hidden = [mainWindow, timerWindow, guideWindow, setupGuideWindow, shortcutsWindow, ...pageWindows.values()].filter((w) => w && !w.isDestroyed() && w.isVisible());
+  const hidden = [mainWindow, timerWindow, guideWindow, setupGuideWindow, shortcutsWindow, micRecordsWindow, ...pageWindows.values()].filter((w) => w && !w.isDestroyed() && w.isVisible());
   const refWasHidden = !!refWin && hidden.includes(refWin);
   try {
     hideTooltip(true);
@@ -3210,7 +3603,7 @@ ipcMain.handle("capture:fullScreenshot", async (event) => {
   const refWin = (callerWin && !callerWin.isDestroyed()) ? callerWin : (mainWindow && !mainWindow.isDestroyed() ? mainWindow : null);
   const display = refWin ? screen.getDisplayMatching(refWin.getBounds()) : screen.getPrimaryDisplay();
   // Launch-0（スマホから撮影を実行したとき、前面に出ている）も映り込まないよう隠す
-  const hidden = [mainWindow, timerWindow, guideWindow, setupGuideWindow, shortcutsWindow, launch0Window, ...pageWindows.values()].filter((w) => w && !w.isDestroyed() && w.isVisible());
+  const hidden = [mainWindow, timerWindow, guideWindow, setupGuideWindow, shortcutsWindow, micRecordsWindow, launch0Window, ...pageWindows.values()].filter((w) => w && !w.isDestroyed() && w.isVisible());
   try {
     hideTooltip(true);
     hidden.forEach((w) => w.hide());
@@ -3240,19 +3633,57 @@ ipcMain.handle("capture:fullScreenshot", async (event) => {
 });
 
 // ---- 全データの初期化（リセット） ----
-ipcMain.handle("app:reset", (event) => {
+ipcMain.handle("app:reset", async (event) => {
+  // マイク：初期化するとマイクのボタンが無くなり、ミュートしたままのマイクを画面から戻せなくなる。
+  // そのため、先に「ミュート解除」だけを行う（ミュートにする操作はしない）。対象は、ボタンにひもづく、接続中のマイクだけ
+  // （ボタンのないマイク、Windows側で自分でミュートしたマイクには触らない）。
+  // 先に、ボタンにひもづくマイクの設定と定期確認を止めて、初期化のあとにつないだマイクを、勝手に操作しないようにする。
+  let micFailed = false;
+  let toReserve = [];
+  if (process.platform === "win32") {
+    const resetSpec = (() => { try { return micCore.micRemovalSpec(loadTiles(), [], false); } catch (e) { return null; } })();
+    // 初期化で消えるボタンのマイクのうち、いまつながっていないもの：初期化が行われたあとで、「予約」に入れる
+    try {
+      if (resetSpec) {
+        const dry = await withTimeout(micManager.unmuteForRemoval(resetSpec, true), 5000, null);
+        if (dry && dry.ok && Array.isArray(dry.notConnected)) toReserve = dry.notConnected;
+      }
+    } catch (e) { /* 予約できなくても、初期化は続ける */ }
+    try { applyMicConfig([]); } catch (e) { /* 無視 */ }
+    try {
+      if (resetSpec) {
+        const r = await withTimeout(micManager.unmuteForRemoval(resetSpec, false), 12000, { ok: false, error: "timeout" }); // false＝解除だけ
+        if (!r || (!r.ok && r.error !== "unavailable") || (Array.isArray(r.failed) && r.failed.length)) micFailed = true; // 「この環境では使えない」は、解除するものが無いので失敗扱いにしない
+      }
+    } catch (e) { micFailed = true; }
+    try { micManager.clearOurMuted(); } catch (e) { /* 無視 */ }
+  }
   unregisterAllHotkeys();
   try { saveTiles([]); } catch (e) {}
-  try { saveSettings({ ...DEFAULT_SETTINGS }); } catch (e) {}
+  try { saveSettings({ ...DEFAULT_SETTINGS, launchAtLogin: true }); } catch (e) {} // 初期化したときは、自動起動もONに戻る
   try { fs.rmSync(BG_DIR, { recursive: true, force: true }); } catch (e) {}
-  applySettings(DEFAULT_SETTINGS);
+  applySettings({ ...DEFAULT_SETTINGS, launchAtLogin: true });
+  // マイクの注意書きの「確認済み」を消す（もう一度、最初のマイクボタンを保存するときに出る）。予約は、残す（つながったとき、解除するため）。
+  let reservedNames = [];
+  try {
+    const st = loadMicStore();
+    st.ui.consent = 0;
+    if (toReserve.length) reservedNames = micRecords.reserve(st, toReserve, Date.now()).map((x) => x.name);
+    saveMicStoreNow();
+  } catch (e) { /* 無視 */ }
+  if (process.platform === "win32") {
+    try {
+      if (micRecords.reservedList(loadMicStore()).length > 0) applyMicConfig([]); // 予約が残っているときは、確認を続ける
+      else micManager.shutdown();
+    } catch (e) { /* 無視 */ }
+  }
   // 初期化するとページは1つに戻るため、ページ別画面として開いていたウィンドウは全て閉じる。
   for (const w of pageWindows.values()) { if (w && !w.isDestroyed()) w.close(); }
   pageWindows.clear();
   for (const w of allAppWindows()) {
     if (w.webContents !== event.sender) { w.webContents.send("tiles:changed"); w.webContents.send("settings:changed"); }
   }
-  return true;
+  return micFailed || reservedNames.length ? { micFailed, reserved: reservedNames } : true;
 });
 
 // ---- 設定のバックアップ／復元 ----

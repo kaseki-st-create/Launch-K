@@ -26,7 +26,7 @@ const TILE_TYPES = new Set([
   "pageswitch", "brightness", "media", "qr", "zoom", "timer", "shortcutKeys", "screenshotFull", "multi",
 ]);
 // マルチ操作の中に入れられない種類
-const SUB_EXCLUDED = new Set(["multi", "qr", "sound"]);
+const SUB_EXCLUDED = new Set(["multi", "qr", "sound", "mic"]); // 「マイク（すべてまとめて）」は廃止（古いバックアップのものは、取り除く）
 // 押すと、PC上のプログラム・ファイル・フォルダを起動する種類（バックアップ由来のものは、初回に確認する）
 const LAUNCH_TYPES = new Set(["app", "file", "folder"]);
 
@@ -99,7 +99,14 @@ function sanitizeIcon(raw, tileType) {
 function sanitizeTile(raw, opts) {
   const o = opts || {};
   if (!isPlainObject(raw)) return null;
-  const type = typeof raw.type === "string" ? raw.type : "";
+  let type = typeof raw.type === "string" ? raw.type : "";
+  // 「マイク（すべてまとめて）」は廃止した。古いバックアップのボタンは、「マイク（1台ずつ）」のマイク未選択（グレー表示）に変える
+  if (type === "mic" && !o.sub) {
+    type = "micdev";
+    raw = Object.assign({}, raw, { type: "micdev", micDeviceId: "", micDeviceName: "" });
+    delete raw.micExcludeIds;
+    if (o.legacy) o.legacy.tiles += 1;
+  }
   if (!TILE_TYPES.has(type)) return null;
   if (o.sub && SUB_EXCLUDED.has(type)) return null;
   const t = { type };
@@ -125,7 +132,6 @@ function sanitizeTile(raw, opts) {
   if (raw.browser !== undefined) t.browser = word(raw.browser);
   if (raw.memoMode !== undefined) t.memoMode = word(raw.memoMode);
   if (raw.switchMode !== undefined) t.switchMode = word(raw.switchMode);
-  if (raw.autoMute !== undefined) t.autoMute = bool(raw.autoMute);
   if (raw.autoPaste !== undefined) t.autoPaste = bool(raw.autoPaste);
   if (raw.openMaximized !== undefined) t.openMaximized = bool(raw.openMaximized);
   if (raw.keepInExistingWindow !== undefined) t.keepInExistingWindow = bool(raw.keepInExistingWindow);
@@ -134,6 +140,8 @@ function sanitizeTile(raw, opts) {
   if (Array.isArray(raw.micExcludeIds)) t.micExcludeIds = raw.micExcludeIds.filter((x) => typeof x === "string").slice(0, 64).map((x) => str(x, 300));
   if (type === "multi" && !o.sub) {
     const subs = Array.isArray(raw.subActions) ? raw.subActions : [];
+    const legacySubs = subs.filter((x) => x && x.type === "mic").length;
+    if (legacySubs && o.legacy) { o.legacy.subs += legacySubs; o.legacy.multi.push(str(raw.name, 40) || "（名前なし）"); }
     t.subActions = subs.slice(0, MAX_SUBS).map((s) => sanitizeTile(s, { sub: true })).filter(Boolean);
   } else if (!o.sub) {
     t.subActions = [];
@@ -173,6 +181,7 @@ function sanitizeSettings(raw) {
   const s = cloneSafe(raw, 0) || {};
   if ("pageCount" in s) s.pageCount = intIn(s.pageCount, 1, MAX_PAGES, 1);
   delete s.l0BlockMicUnmute; // 廃止した設定
+  for (const k of ["micNotifyOnStart", "micNotifyOnConnect"]) { if (k in s) s[k] = s[k] !== false; } // マイクの自動解除の通知のON/OFF
   return s;
 }
 
@@ -222,7 +231,8 @@ function sanitizeBackup(raw, opts) {
   if (isPage && !hasTiles) return { ok: false, error: "画面ごとのバックアップとして読み込めません（ボタンが入っていません）" };
 
   const data = {};
-  const report = { trusted, tilesIn: hasTiles ? raw.tiles.length : 0, tilesOut: 0, dropped: 0, needsConfirm: 0, summary: null };
+  const legacy = { tiles: 0, subs: 0, multi: [] }; // 「マイク（すべてまとめて）」を変えた数
+  const report = { trusted, tilesIn: hasTiles ? raw.tiles.length : 0, tilesOut: 0, dropped: 0, needsConfirm: 0, summary: null, legacyAllMic: null };
   let settings;
   if (hasSettings) { settings = sanitizeSettings(raw.settings); if (settings) data.settings = settings; }
   if (isPage) {
@@ -235,7 +245,7 @@ function sanitizeBackup(raw, opts) {
     const perPage = {};
     const tiles = [];
     for (const rt of raw.tiles.slice(0, MAX_ARRAY * 3)) {
-      const t = sanitizeTile(rt, {});
+      const t = sanitizeTile(rt, { legacy });
       if (!t) { report.dropped++; continue; }
       if (seen.has(t.id)) t.id = newId();
       seen.add(t.id);
@@ -255,6 +265,7 @@ function sanitizeBackup(raw, opts) {
     data.tiles = tiles;
     report.tilesOut = tiles.length;
     report.summary = summarize(tiles);
+    if (legacy.tiles || legacy.subs) report.legacyAllMic = { tiles: legacy.tiles, subs: legacy.subs, multi: legacy.multi.slice(0, 8) };
   }
   return { ok: true, data, report };
 }

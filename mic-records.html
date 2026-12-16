@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';" />
+<title>マイクの記録</title>
+<style>
+  :root {
+    --bg: #17181c;
+    --panel: #1f2126;
+    --panel-alt: #26282e;
+    --border: #33353c;
+    --text: #f2f2f4;
+    --text-muted: #9b9ea6;
+    --accent: #6c8bff;
+    --accent-contrast: #10121a;
+    --danger: #ff6b5e;
+    --warn: #ffb84d;
+    --green: #4cd37a;
+    --red: #ff5a5a;
+    --yellow: #ffcc33;
+    --gray: #8a8d95;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, "Segoe UI", "Hiragino Sans", "Noto Sans JP", system-ui, sans-serif;
+    overflow: hidden;
+  }
+  .frame { display: flex; flex-direction: column; height: 100%; border: 1px solid var(--border); overflow: hidden; }
+  .title-bar {
+    -webkit-app-region: drag;
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 8px 8px 8px 12px; background: var(--panel); border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+  .title-bar .label { font-size: 12px; color: var(--text-muted); letter-spacing: 1px; }
+  .title-bar .btns { display: flex; gap: 6px; -webkit-app-region: no-drag; }
+  .icon-btn {
+    width: 26px; height: 26px; border-radius: 7px; border: 1px solid var(--border);
+    background: var(--panel-alt); color: var(--text-muted); font-size: 13px;
+    display: flex; align-items: center; justify-content: center; cursor: pointer; padding: 0;
+  }
+  .icon-btn.active { background: var(--accent); border-color: var(--accent); color: var(--accent-contrast); }
+  .icon-btn:hover { color: var(--text); }
+  .content { flex: 1; overflow-y: auto; padding: 10px 12px 16px; }
+  .summary { font-size: 12px; color: var(--text-muted); margin: 0 0 8px; }
+  .row {
+    display: grid; grid-template-columns: minmax(150px, 1.3fr) minmax(90px, 0.8fr) minmax(110px, 0.9fr) minmax(130px, 1.2fr) minmax(70px, 0.6fr);
+    gap: 8px 12px; align-items: start;
+    padding: 9px 10px; margin-bottom: 5px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+  }
+  .row.head { background: transparent; border: none; padding: 2px 10px; font-size: 11px; color: var(--text-muted); }
+  .row.dim { opacity: 0.75; }
+  .cell { font-size: 12px; min-width: 0; word-break: break-all; line-height: 1.55; }
+  .cell .name { font-size: 13px; font-weight: 600; color: var(--text); }
+  .cell .sub { font-size: 11px; color: var(--text-muted); }
+  .namewrap { display: flex; gap: 8px; align-items: flex-start; }
+  .dot { width: 11px; height: 11px; border-radius: 50%; margin-top: 4px; flex-shrink: 0; background: var(--gray); }
+  .dot.green { background: var(--green); }
+  .dot.red { background: var(--red); }
+  .dot.yellow { background: var(--yellow); }
+  .dot.gray { background: var(--gray); }
+  .dot.blink { animation: pulse 2.4s ease-in-out infinite; }
+  @keyframes pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.35; transform: scale(0.86); } }
+  @media (prefers-reduced-motion: reduce) { .dot.blink { animation: none; } }
+  .state { font-weight: 600; }
+  .state.muted { color: var(--red); }
+  .state.open { color: var(--green); }
+  .state.unknown { color: var(--yellow); }
+  .badge {
+    display: inline-block; font-size: 10px; padding: 1px 6px; border-radius: 6px; border: 1px solid var(--border);
+    background: var(--panel-alt); color: var(--text-muted); white-space: nowrap; margin-top: 3px;
+  }
+  .badge.reserve { color: var(--warn); border-color: #6b5226; }
+  .bind { color: var(--text); }
+  .bind.none { color: var(--text-muted); }
+  .remain.warn { color: var(--warn); font-weight: 700; }
+  .ops { display: flex; flex-direction: column; gap: 5px; align-items: stretch; }
+  .btn {
+    padding: 4px 8px; border-radius: 7px; border: 1px solid var(--border); background: var(--panel-alt); color: var(--text);
+    font-size: 11px; cursor: pointer; white-space: nowrap;
+  }
+  .btn:hover { border-color: var(--accent); }
+  .btn.danger { color: var(--danger); }
+  .empty { font-size: 13px; color: var(--text-muted); padding: 24px 6px; text-align: center; line-height: 1.8; }
+  .note { font-size: 11px; color: var(--text-muted); margin: 10px 0 14px; line-height: 1.7; }
+  .guide { border: 1px solid var(--border); border-radius: 10px; background: var(--panel); margin-top: 12px; overflow: hidden; }
+  .guide-head {
+    width: 100%; text-align: left; background: var(--panel-alt); color: var(--text); border: none;
+    padding: 9px 12px; font-size: 13px; font-weight: 700; cursor: pointer; display: flex; gap: 8px; align-items: center;
+  }
+  .guide-body { padding: 10px 14px 12px; font-size: 12px; line-height: 1.8; color: var(--text); }
+  .guide-body h4 { margin: 10px 0 4px; font-size: 12px; color: var(--warn); }
+  .guide-body ul { margin: 4px 0 0; padding-left: 18px; }
+  .guide-body[hidden] { display: none; }
+  .overlay { position: fixed; inset: 0; background: rgba(0,0,0,0.55); display: none; align-items: center; justify-content: center; padding: 16px; z-index: 50; }
+  .overlay.show { display: flex; }
+  .modal { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px; max-width: 420px; width: 100%; }
+  .modal p { margin: 0 0 14px; font-size: 13px; line-height: 1.7; white-space: pre-line; }
+  .modal .actions { display: flex; gap: 8px; justify-content: flex-end; }
+  .modal .btn { font-size: 12px; padding: 6px 12px; }
+</style>
+</head>
+<body>
+<div class="frame">
+  <div class="title-bar">
+    <div class="label">マイクの記録</div>
+    <div class="btns">
+      <button class="icon-btn" id="lockBtn" type="button" title="常に最前面に表示">🔓</button>
+      <button class="icon-btn" id="refreshBtn" type="button" title="最新の状態に更新">↻</button>
+      <button class="icon-btn" id="minBtn" type="button" title="最小化">－</button>
+      <button class="icon-btn" id="closeBtn" type="button" title="閉じる">✕</button>
+    </div>
+  </div>
+  <div class="content" id="content"></div>
+</div>
+<div class="overlay" id="overlay"><div class="modal" id="modal"></div></div>
+<script>
+(function () {
+  "use strict";
+  var contentEl = document.getElementById("content");
+  var overlayEl = document.getElementById("overlay");
+  var modalEl = document.getElementById("modal");
+  var data = null;
+  var guideOpen = true;
+  var modalOpen = false;
+  var api = window.micRecordsApi;
+
+  function el(tag, cls, text) {
+    var e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text !== undefined && text !== null) e.textContent = text;
+    return e;
+  }
+  function two(n) { return (n < 10 ? "0" : "") + n; }
+  function fmtDate(ms, now) {
+    if (typeof ms !== "number") return "（記録なし）";
+    var d = new Date(ms);
+    var nd = new Date(now || Date.now());
+    var base = two(d.getMonth() + 1) + "/" + two(d.getDate()) + " " + two(d.getHours()) + ":" + two(d.getMinutes());
+    return d.getFullYear() === nd.getFullYear() ? base : d.getFullYear() + "/" + base;
+  }
+  // 状態の見せ方：接続中は点滅（緑＝開いている／赤＝ミュート中／灰＝不明）。接続なしは点滅せず、開いている＝緑、ミュート中・不明＝黄。
+  function look(row) {
+    if (row.connected === null) return { dot: "gray", blink: false, label: "確認中", cls: "unknown", sub: "接続の状態を読み取っています" };
+    if (row.connected) {
+      if (row.muted === true) return { dot: "red", blink: true, label: "ミュート中", cls: "muted", sub: "● いま接続中" };
+      if (row.muted === false) return { dot: "green", blink: true, label: "開いている", cls: "open", sub: "● いま接続中" };
+      return { dot: "gray", blink: true, label: "不明", cls: "unknown", sub: "● いま接続中（状態を読めません）" };
+    }
+    if (row.muted === false) return { dot: "green", blink: false, label: "開いている", cls: "open", sub: "○ 接続なし（最後に確認した状態）" };
+    if (row.muted === true) return { dot: "yellow", blink: false, label: "ミュート中", cls: "muted", sub: "○ 接続なし（最後に確認した状態）" };
+    return { dot: "yellow", blink: false, label: "不明", cls: "unknown", sub: "○ 接続なし（最後に確認した状態）" };
+  }
+
+  function bindingLines(row) {
+    var wrap = el("div", "cell");
+    if (!row.bindings || !row.bindings.length) { wrap.appendChild(el("div", "bind none", "ボタンなし")); return wrap; }
+    row.bindings.forEach(function (b) {
+      var where = (data.pageCount > 1 ? "画面" + b.page + " " : "") + "「" + b.tile + "」";
+      var kind = b.kind === "all" ? (b.excluded ? "（全マイク・除外中）" : "（全マイク）") : "（1台用）";
+      wrap.appendChild(el("div", "bind", where + kind));
+    });
+    return wrap;
+  }
+
+  function askConfirm(message, okLabel, onOk) {
+    modalOpen = true;
+    while (modalEl.firstChild) modalEl.removeChild(modalEl.firstChild);
+    modalEl.appendChild(el("p", "", message));
+    var actions = el("div", "actions");
+    var cancel = el("button", "btn", "やめる");
+    cancel.type = "button";
+    var ok = el("button", "btn danger", okLabel);
+    ok.type = "button";
+    actions.appendChild(cancel); actions.appendChild(ok);
+    modalEl.appendChild(actions);
+    overlayEl.classList.add("show");
+    function close() { overlayEl.classList.remove("show"); modalOpen = false; document.removeEventListener("keydown", onKey, true); }
+    function onKey(e) {
+      if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); close(); }
+    }
+    document.addEventListener("keydown", onKey, true);
+    cancel.addEventListener("click", close);
+    ok.addEventListener("click", function () { close(); onOk(); });
+    try { cancel.focus(); } catch (e) { /* 無視 */ }
+  }
+
+  function render() {
+    while (contentEl.firstChild) contentEl.removeChild(contentEl.firstChild);
+    var rows = data && Array.isArray(data.rows) ? data.rows : [];
+    var reservedCount = rows.filter(function (r) { return r.reserved; }).length;
+    contentEl.appendChild(el("div", "summary", rows.length ? ("記録：" + rows.length + "台" + (reservedCount ? "　⏳予約中：" + reservedCount + "台" : "")) : ""));
+
+    if (!rows.length) {
+      contentEl.appendChild(el("div", "empty", "まだ記録がありません。\nマイクのボタンを作ると、つながったマイクがここに記録されます（Launch-Kが動いている間）。"));
+      contentEl.lastChild.style.whiteSpace = "pre-line";
+    } else {
+      var head = el("div", "row head");
+      ["マイク名", "最後の状態", "最後に接続を確認", "紐づけ", "保存の残り"].forEach(function (t) { head.appendChild(el("div", "cell", t)); });
+      contentEl.appendChild(head);
+      rows.forEach(function (row) {
+        var lk = look(row);
+        var r = el("div", "row" + (row.connected === false ? " dim" : ""));
+        // 名前
+        var c1 = el("div", "cell");
+        var nw = el("div", "namewrap");
+        nw.appendChild(el("span", "dot " + lk.dot + (lk.blink ? " blink" : "")));
+        var nm = el("div", "");
+        nm.appendChild(el("div", "name", row.name));
+        nm.appendChild(el("div", "sub", lk.sub));
+        if (row.reserved) nm.appendChild(el("span", "badge reserve", "⏳ つながったら解除する予約中"));
+        nw.appendChild(nm);
+        c1.appendChild(nw);
+        r.appendChild(c1);
+        // 最後の状態
+        var c2 = el("div", "cell");
+        c2.appendChild(el("div", "state " + lk.cls, lk.label));
+        r.appendChild(c2);
+        // 最後に接続を確認
+        var c3 = el("div", "cell", row.connected === true ? "いま" : fmtDate(row.lastSeen, data.now));
+        r.appendChild(c3);
+        // 紐づけ
+        r.appendChild(bindingLines(row));
+        // 保存の残り＋操作
+        var c5 = el("div", "cell");
+        c5.appendChild(el("div", "remain" + (row.remainingDays <= 30 ? " warn" : ""), "あと" + row.remainingDays + "日" + (row.remainingDays <= 30 ? " ⚠" : "")));
+        var ops = el("div", "ops");
+        var ext = el("button", "btn", "＋30日");
+        ext.type = "button";
+        ext.title = "保存の期限を30日のばします（残りが365日を超えない範囲まで）";
+        ext.addEventListener("click", function () { api.extend(row.id).then(load); });
+        ops.appendChild(ext);
+        if (row.reserved) {
+          var cancel = el("button", "btn danger", "予約を取り消す");
+          cancel.type = "button";
+          cancel.addEventListener("click", function () {
+            askConfirm("「" + row.name + "」の予約を取り消します。\nこのあと、つながったときに、ミュートが残っていても、自動では解除されなくなります。\n（記録は残ります）", "予約を取り消す", function () { api.cancelReserve(row.id).then(load); });
+          });
+          ops.appendChild(cancel);
+        }
+        var del = el("button", "btn danger", "一覧から消す");
+        del.type = "button";
+        del.addEventListener("click", function () {
+          var msg = "「" + row.name + "」を、一覧から消します。" + (row.reserved ? "\n予約中なので、予約も一緒に消えます。つながったときに、自動では解除されなくなります。" : "");
+          askConfirm(msg, "一覧から消す", function () { api.remove(row.id).then(load); });
+        });
+        ops.appendChild(del);
+        c5.appendChild(ops);
+        r.appendChild(c5);
+        contentEl.appendChild(r);
+      });
+    }
+    contentEl.appendChild(el("div", "note", "※ この一覧は、Launch-Kがマイクの確認をしている間（マイクボタンがあるとき）に作られます。バックアップには含まれません。保存は最後に接続を確認してから180日です。"));
+
+    // 予約の説明（開閉できる。開閉の状態は覚える）
+    var guide = el("div", "guide");
+    var gh = el("button", "guide-head", (guideOpen ? "▼" : "▶") + " ミュート解除の予約とは");
+    gh.type = "button";
+    var gb = el("div", "guide-body");
+    gb.hidden = !guideOpen;
+    gb.appendChild(el("div", "", "ミュートしたまま、つながっていないマイクのボタンを消すと、Launch-Kからは戻せなくなります（つながっていないマイクは、操作できないためです）。そこで、そのマイクを自動で「予約」に入れます。次につながったとき（Launch-Kが動いている間）、ミュートが残っていれば、自動で解除します。"));
+    gb.appendChild(el("div", "", "予約は、この窓で取り消したり、期限をのばしたり（＋30日）できます。"));
+    gb.appendChild(el("h4", "", "それでも、ミュートのままで声が入らないとき"));
+    var ul = el("ul", "");
+    ul.appendChild(el("li", "", "タスクトレイの Launch-K を右クリック →「すべてのマイクのミュートを解除」"));
+    ul.appendChild(el("li", "", "Windowsの「設定 → システム → サウンド → 入力」で、そのマイクを選んで、ミュートを解除"));
+    gb.appendChild(ul);
+    gh.addEventListener("click", function () {
+      guideOpen = !guideOpen;
+      gb.hidden = !guideOpen;
+      gh.textContent = (guideOpen ? "▼" : "▶") + " ミュート解除の予約とは";
+      if (api) api.setGuideOpen(guideOpen);
+    });
+    guide.appendChild(gh); guide.appendChild(gb);
+    contentEl.appendChild(guide);
+  }
+
+  function load() {
+    if (!api) {
+      while (contentEl.firstChild) contentEl.removeChild(contentEl.firstChild);
+      contentEl.appendChild(el("div", "empty", "この画面は、Launch-Kの中から開いてください。"));
+      return;
+    }
+    api.getData().then(function (res) {
+      if (!res || res.ok === false) throw new Error("bad");
+      data = res;
+      guideOpen = res.guideOpen !== false;
+      if (!modalOpen) render();
+    }).catch(function () {
+      if (modalOpen) return;
+      while (contentEl.firstChild) contentEl.removeChild(contentEl.firstChild);
+      contentEl.appendChild(el("div", "empty", "記録を読み込めませんでした。右上の ↻ でもう一度お試しください。"));
+    });
+  }
+
+  document.getElementById("refreshBtn").addEventListener("click", load);
+  var lockBtn = document.getElementById("lockBtn");
+  var locked = false;
+  lockBtn.addEventListener("click", function () {
+    locked = !locked;
+    lockBtn.classList.toggle("active", locked);
+    lockBtn.textContent = locked ? "🔒" : "🔓";
+    if (api) api.setAlwaysOnTop(locked);
+  });
+  document.getElementById("minBtn").addEventListener("click", function () { if (api) api.minimize(); });
+  document.getElementById("closeBtn").addEventListener("click", function () { if (api) api.close(); });
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape" && !modalOpen && api) api.close();
+  });
+  window.addEventListener("focus", load);
+  // 状態が変わるたびに、すぐ更新する。念のため、約5秒ごとにも更新する（確認の画面を出している間は、表示を作り直さない）
+  if (api && api.onChanged) api.onChanged(function () { if (!document.hidden) load(); }); // マイクの状態が変わったら、すぐ更新する
+  setInterval(function () { if (!document.hidden) load(); }, 5000);
+  load();
+})();
+</script>
+</body>
+</html>

@@ -40,6 +40,27 @@ if (process.platform === "win32") {
 
 const available = !!keybd_event;
 
+// ------------------------------------------------------------
+// 起動する相手に「前面に出てよい」許可を渡す（AllowSetForegroundWindow に ASFW_ANY を指定）。
+// Windowsは、入力を受けていないプロセスが勝手に前面へ出るのを禁止している。ボタンから起動した相手
+// （特に、すでに動いているEdge・エクスプローラー・メモなど）は、この許可がないと、後ろに出たり、
+// タスクバーが点滅するだけになる。許可は、次にユーザーの入力があるまで有効。
+// 他の関数とは別に読み込む（この関数が取得できなくても、キー送信などの機能を巻き込まないため）。
+// ------------------------------------------------------------
+const ASFW_ANY = 0xFFFFFFFF; // (DWORD)-1
+let AllowSetForegroundWindowNative = null;
+if (user32) {
+  try {
+    AllowSetForegroundWindowNative = user32.func("AllowSetForegroundWindow", "bool", ["uint32"]);
+  } catch (e) {
+    AllowSetForegroundWindowNative = null;
+  }
+}
+function allowSetForegroundAny() {
+  if (!AllowSetForegroundWindowNative) return false;
+  try { return !!AllowSetForegroundWindowNative(ASFW_ANY); } catch (e) { return false; }
+}
+
 const KEYEVENTF_KEYUP = 2;
 
 // 1つのキーを「押して離す」。戻り値で成否を返し、呼び出し側で失敗時に
@@ -212,6 +233,7 @@ module.exports = {
   pressKeyCombo,
   getForegroundWindowHandle,
   setForegroundWindowHandle,
+  allowSetForegroundAny,
   isWindowHandle,
   processNameAvailable,
   getForegroundProcessName,

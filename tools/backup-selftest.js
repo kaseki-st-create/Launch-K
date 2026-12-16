@@ -12,7 +12,7 @@ const sample = {
   tiles: [
     { id: "a1", name: "ブラウザ", type: "link", url: "https://example.com/?q=1", browser: "chrome", pageIndex: 0, color: "#FFB238", hotkey: "Control+Alt+Shift+A", matchNameColor: false, icon: { kind: "default", value: "" }, subActions: [], action: "up", repeatCount: 1, text: "", filePath: "", volume: 100 },
     { id: "a2", name: "メモ帳", type: "app", filePath: "C:\\Windows\\notepad.exe", memoMode: "open", pageIndex: 0, color: "#6C8BFF", hotkey: "", icon: { kind: "emoji", value: "📝" }, subActions: [], action: "up", repeatCount: 1, text: "", url: "", volume: 100 },
-    { id: "a3", name: "マイク", type: "mic", micExcludeIds: ["x1"], pageIndex: 1, color: "#FF6B5E", hotkey: "", icon: { kind: "image", value: PNG, offValue: PNG }, subActions: [], action: "up", repeatCount: 1, text: "", url: "", filePath: "", volume: 100 },
+    { id: "a3", name: "マイク", type: "micdev", micDeviceId: "", micDeviceName: "", pageIndex: 1, color: "#FF6B5E", hotkey: "", icon: { kind: "image", value: PNG, offValue: PNG }, subActions: [], action: "up", repeatCount: 1, text: "", url: "", filePath: "", volume: 100 },
     { id: "a4", name: "まとめ", type: "multi", pageIndex: 1, color: "#00AA88", hotkey: "", icon: { kind: "css", value: "star", filled: true }, action: "up", repeatCount: 1, text: "", url: "", filePath: "", volume: 100,
       subActions: [{ type: "link", url: "https://a.example", waitAfter: 1 }, { type: "folder", filePath: "C:\\Users", waitAfter: 0 }, { type: "timer" }] },
     { id: "a5", name: "切替", type: "pageswitch", targetPage: 1, switchMode: "open", pageIndex: 0, color: "#FFB238", hotkey: "", icon: { kind: "default", value: "" }, subActions: [], action: "up", repeatCount: 1, text: "", url: "", filePath: "", volume: 100 },
@@ -134,6 +134,25 @@ console.log("[上限]");
   ok(r.data.tiles.length === B.MAX_TILES_PER_PAGE, "1画面あたり64個を超える分は読み込まない");
   const deepSubs = { tiles: [{ id: "x", type: "multi", name: "m", subActions: Array.from({ length: 40 }, () => ({ type: "timer" })) }] };
   ok(B.sanitizeBackup(deepSubs, {}).data.tiles[0].subActions.length === 15, "マルチ操作の動作は15個まで");
+}
+console.log("廃止した「マイク（すべてまとめて）」の変換");
+{
+  const old = {
+    tiles: [
+      { id: "m1", name: "会議マイク", type: "mic", micExcludeIds: ["x1"], autoMute: true, pageIndex: 0, color: "#FF6B5E", hotkey: "Control+Alt+Shift+M", icon: { kind: "css", value: "mic", offValue: "mic" }, subActions: [] },
+      { id: "m2", name: "まとめて操作", type: "multi", pageIndex: 0, color: "#FFB238", hotkey: "", subActions: [{ type: "mic", name: "" }, { type: "volume", action: "mute" }] },
+      { id: "m3", name: "ふつう", type: "link", url: "https://example.com/", pageIndex: 0, color: "#FFB238", hotkey: "", subActions: [] },
+    ],
+  };
+  const r = B.sanitizeBackup(old, {});
+  const t1 = r.ok && r.data.tiles.find((x) => x.id === "m1");
+  ok(r.ok && t1 && t1.type === "micdev" && t1.micDeviceId === "" && t1.micDeviceName === "", "「すべてまとめて」のボタンは、「1台ずつ」のマイク未選択に変わる");
+  ok(t1 && t1.name === "会議マイク" && t1.hotkey === "Control+Alt+Shift+M" && t1.color === "#FF6B5E" && t1.pageIndex === 0 && t1.micExcludeIds === undefined && t1.autoMute === undefined, "名前・ショートカットキー・色・場所は残り、除外リストと自動ミュートは無くなる");
+  const t2 = r.ok && r.data.tiles.find((x) => x.id === "m2");
+  ok(t2 && t2.subActions.length === 1 && t2.subActions[0].type === "volume", "マルチ操作の中の「すべてまとめて」は、取り除かれる（ほかの動作は残る）");
+  ok(r.ok && r.report.legacyAllMic && r.report.legacyAllMic.tiles === 1 && r.report.legacyAllMic.subs === 1 && r.report.legacyAllMic.multi.join() === "まとめて操作", "変えた数が、報告に入る（案内に使う）");
+  const none = B.sanitizeBackup({ tiles: [old.tiles[2]] }, {});
+  ok(none.ok && none.report.legacyAllMic === null, "「すべてまとめて」が無いバックアップでは、報告は空");
 }
 console.log(`\n${pass} 件成功 / ${fail} 件失敗`);
 process.exit(fail ? 1 : 0);

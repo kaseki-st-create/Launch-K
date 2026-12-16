@@ -813,7 +813,7 @@ input.otp {
   function stateOff(t) {
     var key = t.icon && t.icon.toggle;
     var v = key && snap.states ? snap.states[key] : null;
-    return v === true || v === "muted"; // マイクは文字（muted / open / partial / unknown）、それ以外は true/false
+    return v === true || v === "muted" || v === "none_muted"; // マイクは文字（muted / open / partial / unknown / none_muted＝つながっていない・最後はミュート中）、それ以外は true/false
   }
 
   function buildTile(t, cell, chipSize, tileRadius, chipRadius, theme) {
@@ -885,7 +885,7 @@ input.otp {
     b.appendChild(chip);
     // マイク：一部だけ開いている／状態を確認できないときは、右上に注意マーク（PCと同じ）
     var mv = (snap.states && ic.toggle && String(ic.toggle).indexOf("mic:") === 0) ? snap.states[ic.toggle] : null;
-    if (mv === "none" || mv === "unselected") { b.className += " micoff"; b.setAttribute("aria-disabled", "true"); }
+    if (mv === "none" || mv === "none_muted" || mv === "unselected") { b.className += " micoff"; b.setAttribute("aria-disabled", "true"); }
     if (mv === "partial" || mv === "unknown") {
       var mk = document.createElement("span");
       mk.className = "micwarn";

@@ -138,7 +138,7 @@ const TYPE_META = {
 // マルチ操作の中に入れられる動作の種類（無限再帰になる「マルチ操作」自身と、
 // 常時ユーザーの操作待ちで一連の自動実行に向かない「QRコード」表示は除く）
 // マルチ操作の動作に選べない種類：マルチ操作自身・QR・サウンド（サウンドは一時停止／再開・重複なしの管理があるため、単独のボタンだけで使う）
-const SUB_ACTION_TYPES = Object.keys(TYPE_META).filter((k) => k !== "multi" && k !== "qr" && k !== "sound" && k !== "micdev");
+const SUB_ACTION_TYPES = Object.keys(TYPE_META).filter((k) => k !== "multi" && k !== "qr" && k !== "sound" && k !== "micdev" && k !== "mic"); // 「マイク（すべてまとめて）」は廃止
 // Windows標準の「メモ」（notepad.exe）だけは、新しいウィンドウ・新しいタブを
 // 区別する一般的な起動方法が無いため、専用の判定・選択肢を用意する。
 // 選ばれたのが notepad.exe そのものではなく、デスクトップ等の「メモ帳.lnk」（ショートカット）の
@@ -360,7 +360,11 @@ function isMuteStateTile(t) {
 let micSnap = null;
 function micSigOf(ms) {
   if (!ms) return "null";
-  return (ms.ok ? "1" : "0") + (ms.stale ? "s" : "f") + (Array.isArray(ms.devices) ? ms.devices.map((d) => d.id + ":" + d.state + ":" + d.muted).join(",") : "");
+  return (ms.ok ? "1" : "0") + (ms.stale ? "s" : "f") + (Array.isArray(ms.devices) ? ms.devices.map((d) => d.id + ":" + d.state + ":" + d.muted).join(",") : "") + "|" + JSON.stringify(ms.lastMuted || {});
+}
+// つながっていないマイクの、つながっていた最後のミュートの状態（記録から）。ミュート中だったときだけ true
+function micLastMutedOf(tile) {
+  return !!(tile && tile.type === "micdev" && tile.micDeviceId && micSnap && micSnap.lastMuted && micSnap.lastMuted[tile.micDeviceId] === true);
 }
 // このボタンのマイクの状態：muted / open / partial（一部だけミュート）/ none（未接続）/ unselected（マイク未選択）/ unknown（確認できない）/ loading（まだ読んでいない）
 function micState(tile) {
@@ -420,7 +424,12 @@ function scheduleMuteRefresh(delayMs) {
 // このボタンが「今ミュート中か」（アイコンを「オフ」の見た目にするか）
 function isTileMuted(tile) {
   if (tile.type === "volume" && tile.action === "mute") return audioMuteState.speaker === true;
-  if (tile.type === "mic" || tile.type === "micdev") return micState(tile) === "muted";
+  if (tile.type === "mic" || tile.type === "micdev") {
+    const st = micState(tile);
+    if (st === "muted") return true;
+    if (st === "none") return micLastMutedOf(tile); // つながっていない間は、最後に確認した状態の絵（暗く）で見せる
+    return false;
+  }
   return false;
 }
 // ---------- サウンドボタンの再生状態 ----------
@@ -698,6 +707,8 @@ const DEFAULT_SETTINGS = {
   alwaysOnTop: false,
   pageLocks: [], // 画面（ページ）ごとの「常に最前面」。画面番号順のtrue/false
   launchAtLogin: false,
+  micNotifyOnStart: true, // 起動時にマイクのミュートを自動で解除したときの通知
+  micNotifyOnConnect: true, // マイクがつながったときに、ミュートを自動で解除したときの通知
   pageCount: 1,
 };
 
@@ -1370,6 +1381,12 @@ async function init() {
   // 他のウィンドウ（メイン／ページ別画面）でタイルや設定が変更されたときに、
   // このウィンドウにも反映する。
   window.api.onMicChanged(() => { scheduleMuteRefresh(0); refreshMicModalList(); });
+  if (window.api.onMicNotice) window.api.onMicNotice((text) => { if (text) showToast(text); }); // マイクのミュートを自動で解除したときの通知（画面が開いているとき）
+  // Windowsの「音声の機器が変わった」知らせ：すぐ読み直す（つないだ直後に、ボタン・自動解除・記録に反映するため）。届かなくても、定期確認が働く
+  try { if (navigator.mediaDevices && window.api.micDeviceChanged) navigator.mediaDevices.addEventListener("devicechange", () => { window.api.micDeviceChanged(); }); } catch (e) { /* 無視 */ }
+  window.addEventListener("focus", checkLegacyAllMicNotice);
+  document.addEventListener("visibilitychange", checkLegacyAllMicNotice);
+  setTimeout(checkLegacyAllMicNotice, 1500); // 起動して、画面が見えているときの、最初の確認
   window.api.onTilesChanged(async () => {
     tiles = (await window.api.loadTiles()) || [];
     renderGrid();
@@ -2743,7 +2760,6 @@ function renderMicDevSettings(t, host) {
     if (!shown.length) html += `<div class="path-preview">接続中のマイクが見つかりません。${showAll ? "" : "「録音デバイスをすべて表示」を入れると、マイク以外の入力も表示します。"}</div>`;
     html += `<label style="display:flex;gap:8px;align-items:center;margin:8px 0;cursor:pointer;"><input type="checkbox" id="micShowAll" ${showAll ? "checked" : ""}><span>録音デバイスをすべて表示（ステレオミキサーなども出ます）</span></label>`;
     html += `<div class="field-label">元の名前</div><div style="display:flex;gap:8px;align-items:center;"><div class="path-preview" style="margin:0;flex:1;overflow-wrap:anywhere;">${t.micDeviceName ? escapeHtml(t.micDeviceName) : "（未選択）"}</div><button class="btn default" id="micOrigNameBtn" type="button" ${t.micDeviceName ? "" : "disabled"}>元の名前に戻す</button></div>`;
-    html += `<label style="display:flex;gap:8px;align-items:center;margin:10px 0 4px;cursor:pointer;"><input type="checkbox" id="micAutoMute" ${t.autoMute === true ? "checked" : ""}><span>このマイクをつないだ瞬間に、自動でミュートする</span></label>`;
     host.innerHTML = html;
     host.querySelectorAll('input[name="micdevPick"]').forEach((el) => {
       el.addEventListener("change", () => {
@@ -2759,8 +2775,6 @@ function renderMicDevSettings(t, host) {
     });
     const sa = host.querySelector("#micShowAll");
     if (sa) sa.addEventListener("change", () => { modal.micShowAll = sa.checked; renderMicDevSettings(t, host); });
-    const am = host.querySelector("#micAutoMute");
-    if (am) am.addEventListener("change", () => { t.autoMute = am.checked; });
     const ob = host.querySelector("#micOrigNameBtn");
     if (ob) ob.addEventListener("click", () => { t.name = String(C.displayName({ name: t.micDeviceName })).slice(0, 20); const ni = document.getElementById("nameInput"); if (ni) ni.value = t.name; });
     const rb = host.querySelector("#micRematchBtn");
@@ -2866,7 +2880,7 @@ function renderModalCore() {
   typeTrigger.className = "type-select-trigger";
   typeTrigger.innerHTML = `<span>${escapeHtml(TYPE_META[t.type].label)}</span><span class="type-select-trigger-caret">▾</span>`;
   typeTrigger.addEventListener("click", () => {
-    openTypeSelect(Object.keys(TYPE_META), t.type, (key) => {
+    openTypeSelect(Object.keys(TYPE_META).filter((k) => k !== "mic"), t.type, (key) => { // 「マイク（すべてまとめて）」は廃止（選べない）
       t.type = key;
       if (key === "volume" && !VOLUME_ACTIONS[t.action]) t.action = "up";
       if (key === "power" && !POWER_ACTIONS[t.action]) t.action = "sleep";
@@ -2877,7 +2891,7 @@ function renderModalCore() {
       if (key === "zoom" && !ZOOM_ACTIONS[t.action]) t.action = "in";
       if (key === "clipboard" && !CLIPBOARD_ACTIONS[t.action]) t.action = "text";
       if (key === "shortcutKeys" && !SHORTCUT_ACTIONS[t.action]) t.action = "copy";
-      if (key === "micdev") { if (typeof t.micDeviceId !== "string") t.micDeviceId = ""; if (typeof t.micDeviceName !== "string") t.micDeviceName = ""; t.autoMute = t.autoMute === true; }
+      if (key === "micdev") { if (typeof t.micDeviceId !== "string") t.micDeviceId = ""; if (typeof t.micDeviceName !== "string") t.micDeviceName = ""; delete t.autoMute; }
       if (key === "mic" && !Array.isArray(t.micExcludeIds)) t.micExcludeIds = [];
       if (key === "multi" && (!Array.isArray(t.subActions) || t.subActions.length < 2)) {
         t.subActions = [{ type: "link", url: "" }, { type: "link", url: "" }];
@@ -3382,9 +3396,11 @@ function renderModalCore() {
     iconSpecific.querySelectorAll(".css-icon-swatch").forEach((el) => {
       el.addEventListener("click", () => {
         const next = { ...t.icon, [activeValueKey]: el.dataset.key };
-        // オン用に、オン/オフ対応のアイコンを選んだとき、オフ用が未選択なら、同じアイコン（オフのときは斜線入り）を自動で入れる
+        // オン用に、オン/オフ対応のアイコン（スピーカー・マイク・ヘッドフォン・イヤホン）を選んだとき、オフ用も、同じアイコン（オフのときは斜線入り）に合わせる（通知・説明は出さない）。
+        // ただし、オフ用に、オン/オフ対応でない別のアイコンを自分で選んでいるときは、それを残す。オフ用の側で選んだときは、オフ用だけを変える。
         const picked = CSS_ICONS[el.dataset.key];
-        if (hasToggle && !editingOff && picked && picked.toggle && !t.icon.offValue) next.offValue = el.dataset.key;
+        const curOff = t.icon.offValue ? CSS_ICONS[t.icon.offValue] : null;
+        if (hasToggle && !editingOff && picked && picked.toggle && (!t.icon.offValue || (curOff && curOff.toggle))) next.offValue = el.dataset.key;
         t.icon = next;
         renderModal();
       });
@@ -3545,17 +3561,289 @@ async function saveModalImpl() {
 
   const cleaned = { ...t, name: t.name.trim() };
   // マイク用の設定は、その種類のボタンにだけ残す（種類を変えたあとに、デバイスの紐付けが残らないように）
-  if (cleaned.type !== "micdev") { delete cleaned.micDeviceId; delete cleaned.micDeviceName; delete cleaned.autoMute; }
+  delete cleaned.autoMute; // 「つないだ瞬間に自動でミュート」は廃止
+  if (cleaned.type !== "micdev") { delete cleaned.micDeviceId; delete cleaned.micDeviceName; }
   if (cleaned.type !== "mic") delete cleaned.micExcludeIds;
   // オフ用の色は、オン/オフ用のCSSアイコンを選んでいるボタンの、正しい色（#RRGGBB）だけ残す
   if (!offColorFor(cleaned)) delete cleaned.offColor;
   if ((cleaned.type === "link" || cleaned.type === "qr") && !/^https?:\/\//i.test(cleaned.url)) cleaned.url = "https://" + cleaned.url.trim();
 
   const exists = tiles.some((x) => x.id === cleaned.id);
+  // マイクのボタンを保存するときは、最初の1回だけ、ミュートについての注意書き（赤枠）を出す。やめたときは、編集画面を開いたままにする。
+  if (tileUsesMic(cleaned) && !(await ensureMicConsent())) return;
+  // 既存のボタンを編集するとき、マイクの紐付けが外れる・変わる（別のマイクにする、種類を変える、マルチ操作から外すなど）と、
+  // 元のマイクがミュートのまま取り残されないか確認する。やめたときは、編集画面を開いたままにする。
+  let micOk = { reserve: [] };
+  if (exists) {
+    micOk = await prepareMicBeforeChange(
+      tiles.filter((x) => x.id === cleaned.id),
+      tiles.map((x) => (x.id === cleaned.id ? cleaned : x)),
+      "save"
+    );
+    if (!micOk) return;
+  }
   tiles = exists ? tiles.map((x) => (x.id === cleaned.id ? cleaned : x)) : [...tiles, cleaned];
   await persistTiles();
   renderGrid();
   closeModal();
+  const reserveMsg = await reserveMicAfterChange(micOk); // 保存が行われたあとで、つながっていないマイクを予約に入れる
+  if (reserveMsg) showToast(reserveMsg);
+}
+
+// ---------- ボタン・画面を削除するとき、ミュートのまま取り残されるマイクの確認 ----------
+// マイクのボタンを消すと、ミュートしたままのマイクを、このアプリから戻せなくなる。
+// そこで、削除する中にマイクのボタンがあり、そのマイクが「ミュート中」または「状態不明」なら、確認を出して、
+// 「解除して削除」を選んだときだけ、ミュートを解除してから削除する（解除だけ。ミュートにする操作はしない）。
+//  ・すでに開いている（ミュートでない）マイクは、聞かない。
+//  ・残るボタンの中に、同じマイクを1台だけ操作するボタンがあるときは、聞かない（そのボタンで戻せるため）。
+//  ・つながっていないマイクは、操作できないので、対象にしない。
+//  ・マイクの状態を読めなかったときは、安全側に倒して聞く。
+function micSpecOf(list) { return window.MicCore.micSpecOf(list); }
+// removedTiles＝なくなる（または変わる前の）ボタン、remainingTiles＝そのあとに残る（または変わったあとの）ボタン。
+// countAllTiles＝残る「全マイクまとめて」ボタンも「まだ操作できる」と数えるか（ボタンの編集・読み込みでは true。削除では数えず、安全側で確認する）
+function micRemovalSpec(removedTiles, remainingTiles, countAllTiles) { return window.MicCore.micRemovalSpec(removedTiles, remainingTiles, countAllTiles); }
+const MIC_CHANGE_TEXT = {
+  remove: { will: "削除する", then: "削除します", btn: "解除して削除", not: "削除しませんでした" },
+  save: { will: "保存する", then: "保存します", btn: "解除して保存", not: "保存しませんでした" },
+  import: { will: "読み込む", then: "読み込みます", btn: "解除して読み込む", not: "読み込みませんでした" },
+};
+// 確認は、開いている画面（編集・削除確認など）を作り替えず、その手前に別の確認として重ねて出す。
+// 「やめる」を選んでも、元の画面はそのまま残る（編集中の内容も消えない）。初期位置は「やめる」（Enterでは実行されない）。
+function askMicUnmuteConfirm(targets, unreadable, kind) {
+  return new Promise((resolve) => {
+    const K = MIC_CHANGE_TEXT[kind] || MIC_CHANGE_TEXT.remove;
+    const rows = (Array.isArray(targets) ? targets : []).map((t) => `${escapeHtml(String(t.name || "（名前なし）"))}（${t.muted === true ? "ミュート中" : "状態を確認できません"}）`).join("<br>");
+    const lead = unreadable
+      ? `マイクの状態を確認できませんでした。ミュート中のまま${K.will}と、あとからこのアプリでは戻せなくなるおそれがあります。`
+      : `ミュート中のマイクがあります。このまま${K.will}と、このアプリからは戻せなくなります。`;
+    const wrap = document.createElement("div");
+    wrap.className = "overlay show";
+    wrap.style.zIndex = "70"; // 確認・編集の画面（55）や設定パネルより手前
+    wrap.innerHTML = `
+      <div class="modal">
+        <p style="font-size:14px;color:var(--text);margin-bottom:12px;line-height:1.7;">${lead}<br>ミュートを解除してから${K.then}。</p>
+        ${rows ? `<div class="path-preview" style="margin:0 0 14px;word-break:break-all;line-height:1.7;">${rows}</div>` : ""}
+        <div class="modal-actions"><button class="btn default" data-act="cancel">やめる</button><button class="btn danger" data-act="ok">${K.btn}</button></div>
+      </div>`;
+    document.body.appendChild(wrap);
+    const cancelBtn = wrap.querySelector('[data-act="cancel"]');
+    const okBtn = wrap.querySelector('[data-act="ok"]');
+    let done = false;
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      window.removeEventListener("keydown", onKey, true);
+      wrap.remove();
+      resolve(v);
+    };
+    // 他のEnter・Escの処理（編集画面の「Enterで保存」など）より先に受け取り、この確認の中だけで完結させる
+    function onKey(e) {
+      if (e.key === "Escape") { e.preventDefault(); e.stopImmediatePropagation(); finish(false); return; }
+      if (e.key === "Enter") {
+        if (e.isComposing || e.keyCode === 229) return;
+        e.preventDefault(); e.stopImmediatePropagation();
+        finish(document.activeElement === okBtn); // 「解除して…」にフォーカスがあるときだけ実行。それ以外は「やめる」
+      }
+    }
+    window.addEventListener("keydown", onKey, true);
+    cancelBtn.addEventListener("click", () => finish(false));
+    okBtn.addEventListener("click", () => finish(true));
+    try { cancelBtn.focus({ preventScroll: true }); } catch (e) { /* 無視 */ }
+  });
+}
+// ボタンの削除・画面の削除・ボタンの編集の保存・バックアップの読み込みで、マイクのボタンがなくなる／変わるとき、
+// ミュートのまま取り残されるマイクがないか確認し、必要なら「解除して…」を選んだときだけ、ミュートを解除する。
+// 解除だけを行う（ミュートにする操作はしない）。
+// 戻り値：false＝続けない（やめた・解除できなかった。元の画面は開いたまま）／オブジェクト＝続けてよい。
+//   { reserve:[{id,name}] }＝操作が実際に行われたあとで「ミュート解除の予約」に入れるマイク（つながっていないため、いまは解除できないもの）。
+//   予約は、やめたときや、解除に失敗して続けなかったときには、作らない（操作が実際に行われたときだけ）。
+async function prepareMicBeforeChange(oldTiles, newTiles, kind) {
+  let spec = null;
+  try { spec = micRemovalSpec(oldTiles, newTiles, kind !== "remove"); } catch (e) { spec = null; }
+  if (!spec) return { reserve: [] };
+  const K = MIC_CHANGE_TEXT[kind] || MIC_CHANGE_TEXT.remove;
+  // 名前は、Windowsの一覧にあればそれを、無ければボタンに残っている元の名前を使う
+  const tileNames = new Map();
+  for (const t of Array.isArray(oldTiles) ? oldTiles : []) { if (t && t.type === "micdev" && typeof t.micDeviceId === "string" && t.micDeviceId) tileNames.set(t.micDeviceId, String(t.micDeviceName || "")); }
+  const reserveOf = (r) => (r && Array.isArray(r.notConnected) ? r.notConnected : []).map((x) => ({ id: x.id, name: x.name || tileNames.get(x.id) || "" }));
+  let peek;
+  try { peek = await window.api.micUnmuteForRemoval(spec, true); } catch (e) { peek = { ok: false, error: "failed" }; }
+  if (peek && peek.ok && (!Array.isArray(peek.targets) || peek.targets.length === 0)) return { reserve: reserveOf(peek) }; // 取り残されるマイクは無い
+  if (peek && !peek.ok && peek.error === "unavailable") return { reserve: [] }; // この環境ではマイクを操作できない（ミュートしていない）
+  const unreadable = !(peek && peek.ok);
+  const proceed = await askMicUnmuteConfirm(unreadable ? [] : peek.targets, unreadable, kind);
+  if (!proceed) return false;
+  let r;
+  try { r = await window.api.micUnmuteForRemoval(spec, false); } catch (e) { r = null; }
+  if (!r || !r.ok || (Array.isArray(r.failed) && r.failed.length)) {
+    showToast(`マイクのミュートを解除できなかったため、${K.not}（タスクトレイのLaunch-Kから「すべてのマイクのミュートを解除」もできます）`);
+    return false;
+  }
+  return { reserve: unreadable ? [] : reserveOf(peek) };
+}
+// 操作が実際に行われたあとで、つながっていないマイクを「ミュート解除の予約」に入れる。戻り値：その場に出す短い案内（無ければ空）
+async function reserveMicAfterChange(mic) {
+  const items = mic && Array.isArray(mic.reserve) ? mic.reserve : [];
+  if (!items.length) return "";
+  try {
+    const res = await window.api.micReserve(items);
+    const added = res && Array.isArray(res.added) ? res.added : [];
+    if (!added.length) return "";
+    if (added.length === 1) return `ミュート解除の予約に入れました：${added[0].name || "（名前なし）"}（接続されていないため。つながったときに解除します）`;
+    return `接続されていないマイク${added.length}台を、ミュート解除の予約に入れました`;
+  } catch (e) { return ""; }
+}
+
+// ---------- 確認の画面（開いている画面を作り替えず、その手前に重ねて出す）----------
+// opts: { title, paragraphs:[文字列 or {text,strong}], buttons:[{label,value,danger,delayMs}], defaultIndex, cancelValue, red }
+// ・初期位置は defaultIndex のボタン。Enterは、フォーカスのあるボタンを押す（編集画面の「Enterで保存」などには届かない）。Escは cancelValue。
+// ・delayMs があるボタンは、表示から少しの間、押せない（連続で押して通り抜けないように）。
+function askStandaloneChoice(opts) {
+  return new Promise((resolve) => {
+    const wrap = document.createElement("div");
+    wrap.className = "overlay show";
+    wrap.style.zIndex = "70"; // 確認・編集の画面（55）や設定パネルより手前
+    const box = document.createElement("div");
+    box.className = "modal";
+    if (opts.red) box.style.cssText = "border:3px solid #E53935;box-shadow:0 0 0 3px rgba(229,57,53,.25);max-width:540px;";
+    if (opts.title) {
+      const h = document.createElement("div");
+      h.textContent = opts.title;
+      h.style.cssText = "font-size:16px;font-weight:800;margin-bottom:10px;" + (opts.red ? "color:#FF6B5E;" : "");
+      box.appendChild(h);
+    }
+    const body = document.createElement("div");
+    body.style.cssText = "font-size:13px;line-height:1.75;color:var(--text);margin-bottom:14px;max-height:60vh;overflow-y:auto;";
+    for (const p of Array.isArray(opts.paragraphs) ? opts.paragraphs : []) {
+      const d = document.createElement("div");
+      const text = typeof p === "string" ? p : String((p && p.text) || "");
+      d.textContent = text;
+      d.style.marginBottom = "8px";
+      d.style.whiteSpace = "pre-line"; // 本文の改行（「・」の箇条書き）を、そのまま出す
+      if (p && typeof p === "object" && p.strong) d.style.fontWeight = "700";
+      body.appendChild(d);
+    }
+    box.appendChild(body);
+    const actions = document.createElement("div");
+    actions.className = "modal-actions";
+    let done = false;
+    const timers = [];
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      timers.forEach((t) => clearTimeout(t));
+      window.removeEventListener("keydown", onKey, true);
+      wrap.remove();
+      resolve(v);
+    };
+    const buttons = (Array.isArray(opts.buttons) ? opts.buttons : []).map((b) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn " + (b.danger ? "danger" : "default");
+      btn.textContent = b.label;
+      if (b.delayMs) {
+        btn.disabled = true;
+        btn.style.opacity = "0.5";
+        timers.push(setTimeout(() => { btn.disabled = false; btn.style.opacity = ""; }, b.delayMs));
+      }
+      btn.addEventListener("click", () => { if (!btn.disabled) finish(b.value); });
+      actions.appendChild(btn);
+      return btn;
+    });
+    box.appendChild(actions);
+    wrap.appendChild(box);
+    document.body.appendChild(wrap);
+    function onKey(e) {
+      if (e.key === "Escape") { e.preventDefault(); e.stopImmediatePropagation(); finish(opts.cancelValue); return; }
+      if (e.key === "Enter") {
+        if (e.isComposing || e.keyCode === 229) return;
+        e.preventDefault(); e.stopImmediatePropagation();
+        const i = buttons.indexOf(document.activeElement);
+        if (i >= 0 && !buttons[i].disabled) buttons[i].click(); // フォーカスのあるボタンだけ押す。押せない状態のときは、何もしない
+      }
+    }
+    window.addEventListener("keydown", onKey, true);
+    const di = Number.isInteger(opts.defaultIndex) ? opts.defaultIndex : 0;
+    try { (buttons[di] || buttons[0]).focus({ preventScroll: true }); } catch (e) { /* 無視 */ }
+  });
+}
+
+// ---------- 最初のマイクボタンを保存するときの注意書き（赤枠・1回）----------
+// 「確認しました」を押したことは、このPCの専用ファイルに残す（バックアップには含めない。すべて初期化すると消える）。
+function tileUsesMic(t) {
+  if (!t || typeof t !== "object") return false;
+  if (t.type === "mic" || t.type === "micdev") return true;
+  return Array.isArray(t.subActions) && t.subActions.some((x) => x && (x.type === "mic" || x.type === "micdev"));
+}
+async function ensureMicConsent() {
+  let consented = false;
+  try { const r = await window.api.micConsentGet(); consented = !!(r && r.consented); } catch (e) { consented = false; }
+  if (consented) return true;
+  const ok = await askStandaloneChoice({
+    red: true,
+    title: "⚠ マイクのミュートについて（必ずお読みください）",
+    paragraphs: [
+      "ミュートは Windows 側のマイク（録音デバイス）に保存されます。Launch-K を終了しても、ミュートが残ることがあります（マイクや Windows の版によって違います）。",
+      { text: "ただし、Launch-K のアンインストールでは、ミュートは解除されません。アンインストールの前に、ミュートを解除してください。", strong: true },
+      "そのため、Launch-K は、次のときに、ボタンで選んだマイクのミュートを自動で解除します。\n・起動したとき\n・マイクがつながったとき（解除したことを通知します）\n・終了するとき・ウィンドウを閉じるとき（確認が出ます）\nボタンを作っていないマイクは、解除しません。",
+      "ボタンを消したとき、つながっていないマイクは「ミュート解除の予約」に入れます。次につながったときに、ミュートが残っていれば、解除します。つながったことのあるマイクの状態（最後の状態・日付・紐づけ先）は、設定の「🎤 マイクの記録」で見られます。",
+      "ミュートのままで声が入らなくなったときは、タスクトレイの Launch-K を右クリックして、「すべてのマイクのミュートを解除」を押してください。",
+    ],
+    buttons: [
+      { label: "やめる", value: false },
+      { label: "確認しました", value: true, danger: true, delayMs: 2000 },
+    ],
+    defaultIndex: 0,
+    cancelValue: false,
+  });
+  if (!ok) return false;
+  try { await window.api.micConsentSet(); } catch (e) { /* 保存できなくても、先へ進む（次のときに、もう一度出る） */ }
+  return true;
+}
+// 通知をOFFにするときの確認。戻り値：true＝OFFにする
+function confirmMicNotifyOff() {
+  return askStandaloneChoice({
+    title: "通知をOFFにしますか？",
+    paragraphs: [
+      "ONのままがおすすめです。ミュートが自動で解除されたことに、気づけなくなるためです。",
+      "通知をOFFにしても、解除そのものは行われます。",
+    ],
+    buttons: [
+      { label: "ONのままにする（おすすめ）", value: false },
+      { label: "OFFにする", value: true, danger: true },
+    ],
+    defaultIndex: 0,
+    cancelValue: false,
+  });
+}
+
+// ---------- 「マイク（すべてまとめて）」を廃止したことの案内（更新後・バックアップ読み込み後に、1回だけ）----------
+// info: { tiles:変えたボタンの数, subs:取り除いたマルチ操作の動作の数, multi:[マルチ操作の名前] }
+function showLegacyAllMicNotice(info) {
+  const paragraphs = [];
+  if (info && info.tiles > 0) paragraphs.push(`お使いの「マイク（すべてまとめて）」のボタン${info.tiles}個は、「マイク（1台ずつ）」でマイクを選んでいない状態（グレー表示）にしました。`);
+  if (info && info.tiles > 0) paragraphs.push("お手数ですが、各ボタンを編集して、マイク（1台ずつ）で、マイクを選び直してください。名前・アイコン・ショートカットキー・場所は、そのまま残っています。");
+  if (info && info.subs > 0) {
+    const names = (Array.isArray(info.multi) ? info.multi : []).filter(Boolean).map((n) => `「${n}」`).join("");
+    paragraphs.push(`マルチ操作の中の「マイク（すべてまとめて）」${info.subs}個は、取り除きました${names ? "（" + names + "）" : ""}。必要なら、マルチ操作の動作を作り直してください。`);
+  }
+  if (!paragraphs.length) return Promise.resolve(true);
+  return askStandaloneChoice({
+    title: "マイクボタン（すべて）は、この版でなくなりました",
+    paragraphs,
+    buttons: [{ label: "OK", value: true }],
+    defaultIndex: 0,
+    cancelValue: true,
+  });
+}
+let legacyNoticeBusy = false;
+async function checkLegacyAllMicNotice() {
+  if (legacyNoticeBusy || document.visibilityState !== "visible" || !window.api.micLegacyNoticeTake) return; // 画面が見えていないとき（トレイに隠れているとき）は、取り出さない
+  legacyNoticeBusy = true;
+  try {
+    const r = await window.api.micLegacyNoticeTake();
+    if (r && r.notice) await showLegacyAllMicNotice(r.notice);
+  } catch (e) { /* 案内を出せなくても、動作には影響しない */ } finally { legacyNoticeBusy = false; }
 }
 
 // ---------- 削除確認 ----------
@@ -3567,10 +3855,18 @@ function openConfirmDelete(id) {
   `;
   document.getElementById("cancelDel").addEventListener("click", closeModal);
   document.getElementById("confirmDel").addEventListener("click", async () => {
-    tiles = tiles.filter((x) => x.id !== confirmDeleteId);
+    const delId = confirmDeleteId;
+    const delBtn = document.getElementById("confirmDel");
+    delBtn.disabled = true; // 確認の待ち中に、二重に押されないようにする
+    // マイクのボタンなら、ミュートのまま取り残されないか確認する（やめた・解除できなかったときは、削除せず、この画面に戻る）
+    const micOk = await prepareMicBeforeChange(tiles.filter((x) => x.id === delId), tiles.filter((x) => x.id !== delId), "remove");
+    if (!micOk) { delBtn.disabled = false; return; }
+    tiles = tiles.filter((x) => x.id !== delId);
     await persistTiles();
     renderGrid();
     closeModal();
+    const reserveMsg = await reserveMicAfterChange(micOk); // 削除が行われたあとで、つながっていないマイクを予約に入れる
+    if (reserveMsg) showToast(reserveMsg);
   });
   overlayEl.classList.add("show");
 }
@@ -3788,11 +4084,22 @@ function openConfirmImport(data, report) {
   `;
   document.getElementById("cancelImport").addEventListener("click", closeModal);
   document.getElementById("confirmImport").addEventListener("click", async () => {
+    const importBtn = document.getElementById("confirmImport");
+    importBtn.disabled = true; // 確認の待ち中に、二重に押されないようにする
+    // 上書きでマイクのボタンがなくなる／変わるとき、ミュートのまま取り残されないか確認する（やめたときは、この画面に戻る）
+    let micOk = { reserve: [] };
+    if (Array.isArray(data.tiles)) {
+      // 読み込むバックアップにマイクのボタンがあるときは、最初の1回だけ、ミュートについての注意書き（赤枠）を出す
+      if (data.tiles.some(tileUsesMic) && !(await ensureMicConsent())) { importBtn.disabled = false; return; }
+      micOk = await prepareMicBeforeChange(tiles, data.tiles, "import");
+      if (!micOk) { importBtn.disabled = false; return; }
+    }
     const savedPath = await autoSaveBeforeImport();
     if (Array.isArray(data.tiles)) tiles = data.tiles;
     // 同じショートカットキーは1つのボタンにしか設定できないため、バックアップ内で重なっている場合は後のものを未設定にする
     let clearedDup = clearConflictingLaunchHotkeys(tiles);
-    if (data.settings) settings = { ...DEFAULT_SETTINGS, ...data.settings };
+    // 「Windows起動時に自動起動」は、このPCの設定なので、バックアップでは変えない（自動起動が勝手にOFFになると、起動時のミュート解除が働かなくなるため）
+    if (data.settings) settings = { ...DEFAULT_SETTINGS, ...data.settings, launchAtLogin: settings.launchAtLogin };
     removeObsLeftovers(); // 廃止したOBS連携・Discordのボタンや設定が古いバックアップに入っていても取り除く
     removeSoundFromMulti(); // マルチ操作に入れたサウンドの動作も、古いバックアップに入っていれば取り除く
     await persistTiles();
@@ -3804,7 +4111,9 @@ function openConfirmImport(data, report) {
     renderSettingsPanel();
     let msg = clearedDup ? `バックアップを読み込みました（重なっていたショートカットキー${clearedDup}個は未設定にしました）` : "バックアップを読み込みました";
     if (!savedPath) msg += "（読み込み前の自動保存はできませんでした）";
-    showToast(msg);
+    const reserveMsg = await reserveMicAfterChange(micOk); // 読み込みが行われたあとで、つながっていないマイクを予約に入れる
+    showToast(msg + (reserveMsg ? "　" + reserveMsg : ""));
+    if (report && report.legacyAllMic) await showLegacyAllMicNotice(report.legacyAllMic); // 古いバックアップの「マイク（すべて）」を変えたことの案内
   });
   overlayEl.classList.add("show");
 }
@@ -3855,6 +4164,16 @@ function openConfirmImportPage(data, report) {
   `;
   document.getElementById("cancelImportPage").addEventListener("click", closeModal);
   document.getElementById("confirmImportPage").addEventListener("click", async () => {
+    const importPageBtn = document.getElementById("confirmImportPage");
+    importPageBtn.disabled = true; // 確認の待ち中に、二重に押されないようにする
+    // この画面のマイクのボタンがなくなる／変わるとき、ミュートのまま取り残されないか確認する（やめたときは、この画面に戻る）
+    if (incoming.some(tileUsesMic) && !(await ensureMicConsent())) { importPageBtn.disabled = false; return; } // 最初の1回だけ、ミュートについての注意書き（赤枠）
+    const micOk = await prepareMicBeforeChange(
+      tiles.filter((t) => (t.pageIndex || 0) === WINDOW_PAGE_INDEX),
+      [...tiles.filter((t) => (t.pageIndex || 0) !== WINDOW_PAGE_INDEX), ...incoming],
+      "import"
+    );
+    if (!micOk) { importPageBtn.disabled = false; return; }
     const savedPath = await autoSaveBeforeImport();
     const otherTiles = tiles.filter((t) => (t.pageIndex || 0) !== WINDOW_PAGE_INDEX);
     const built = buildImportedPageTiles(incoming, otherTiles, WINDOW_PAGE_INDEX, settings.pageCount);
@@ -3876,7 +4195,9 @@ function openConfirmImportPage(data, report) {
     if (built.clearedHotkeys) msg += `（他の画面と重なるショートカットキー${built.clearedHotkeys}個は未設定にしました）`;
     if (built.cutOff) msg += `（1画面の上限64個を超えた${built.cutOff}個は読み込んでいません）`;
     if (!savedPath) msg += "（読み込み前の自動保存はできませんでした）";
-    showToast(msg);
+    const reserveMsg = await reserveMicAfterChange(micOk); // 読み込みが行われたあとで、つながっていないマイクを予約に入れる
+    showToast(msg + (reserveMsg ? "　" + reserveMsg : ""));
+    if (report && report.legacyAllMic) await showLegacyAllMicNotice(report.legacyAllMic); // 古いバックアップの「マイク（すべて）」を変えたことの案内
   });
   overlayEl.classList.add("show");
 }
@@ -3926,10 +4247,15 @@ function renderSettingsPanel() {
       <div class="path-preview" style="margin-top:8px;margin-bottom:0;line-height:1.7;">ショートカットキー Ctrl+Shift+Alt+K で開くことが可能。</div>
       <button class="btn default" id="setupGuideBtn" style="width:100%;margin-top:10px;line-height:1.5;">📶 スマホから操作の手順<br>（Tailscaleの導入手順）</button>
     </div>
-    <div class="settings-section">
-      <div class="toggle-row"><span>タイトル（Launch-K）を表示${scope}</span><input type="checkbox" id="showTitleChk" ${pt.showTitle === true ? "checked" : ""} /></div>
-      <div class="toggle-row"><span>Windows起動時に自動起動</span><input type="checkbox" id="loginChk" ${settings.launchAtLogin ? "checked" : ""} /></div>
-      <div class="link-row" id="shortcutsLink" style="margin-top:4px;">⌨ ショートカットの一覧</div>
+    <div class="settings-section boxed">
+      <h3>⌨ ショートカット</h3>
+      <div class="link-row" id="shortcutsLink">⌨ ショートカットの一覧</div>
+    </div>
+    <div class="settings-section boxed">
+      <h3>🎤 マイクの記録</h3>
+      <div class="link-row" id="micRecordsLink">🎤 マイクの記録を開く</div>
+      <div class="toggle-row" style="margin-top:8px;"><span>起動時 : ミュート解除時に通知する</span><input type="checkbox" id="micNotifyStartChk" ${settings.micNotifyOnStart !== false ? "checked" : ""} /></div>
+      <div class="toggle-row" style="margin-bottom:0;"><span>接続されたとき : ミュート解除時に通知する</span><input type="checkbox" id="micNotifyConnectChk" ${settings.micNotifyOnConnect !== false ? "checked" : ""} /></div>
     </div>
     <div class="settings-section boxed">
       <h3>画面切替</h3>
@@ -3990,6 +4316,12 @@ function renderSettingsPanel() {
         <button class="btn default" id="exportPageBtn">エクスポート</button>
         <button class="btn default" id="importPageBtn">インポート</button>
       </div>
+    </div>
+    <div class="settings-section boxed">
+      <h3>起動と表示</h3>
+      <div class="toggle-row"><span>タイトル（Launch-K）を表示${scope}</span><input type="checkbox" id="showTitleChk" ${pt.showTitle === true ? "checked" : ""} /></div>
+      <div class="toggle-row" style="margin-bottom:4px;"><span>Windows起動時に自動起動</span><input type="checkbox" id="loginChk" ${settings.launchAtLogin ? "checked" : ""} /></div>
+      <div class="path-preview" style="margin:0;line-height:1.7;">ONにすると、PCの起動時にミュートが残っていれば自動で解除します。</div>
     </div>
     <div id="linksSection"></div>
     <div class="settings-section boxed">
@@ -4219,6 +4551,20 @@ function renderSettingsPanel() {
   // タイトル表示は画面ごとの設定（この窓の画面だけに反映）
   document.getElementById("showTitleChk").addEventListener("change", async (e) => { currentPageTheme().showTitle = e.target.checked; await persistSettings(); renderGrid(); });
   document.getElementById("shortcutsLink").addEventListener("click", () => window.api.openShortcuts());
+  document.getElementById("micRecordsLink").addEventListener("click", () => window.api.openMicRecords());
+  // 通知のON/OFF（起動時・つながったとき）。OFFにするときだけ、毎回確認する。OFFでも、ミュートの解除そのものは行われる。
+  [["micNotifyStartChk", "micNotifyOnStart"], ["micNotifyConnectChk", "micNotifyOnConnect"]].forEach(([id, key]) => {
+    const chk = document.getElementById(id);
+    chk.addEventListener("change", async (e) => {
+      if (e.target.checked) { settings[key] = true; await persistSettings(); return; }
+      e.target.checked = true; // 確認の結果が出るまでは、ONのまま
+      const off = await confirmMicNotifyOff();
+      if (!off) return;
+      e.target.checked = false;
+      settings[key] = false;
+      await persistSettings();
+    });
+  });
   document.getElementById("gapZeroChk").addEventListener("change", async (e) => {
     currentPageTheme().gapZero = e.target.checked;
     currentPage = 0;
@@ -4377,7 +4723,7 @@ function openNewPageModal() {
   modalBodyEl.innerHTML = `
     <p style="font-size:14px;color:var(--text);margin-bottom:12px;">画面${settings.pageCount + 1}を追加します。設定をどうしますか？</p>
     <div class="type-row" id="newPageSourceRow" style="margin-bottom:8px;"></div>
-    <div class="path-preview" style="margin-top:0;margin-bottom:16px;">登録したボタン以外は、すべて同じ設定になります（ボタン自体はコピーされません）。</div>
+    <div class="path-preview" style="margin-top:0;margin-bottom:16px;">登録したボタン以外は、すべて同じ設定になります<br>（ボタン自体はコピーされません）。</div>
     <div class="modal-actions"><button class="btn default" id="cancelNewPage">キャンセル</button><button class="btn primary" id="confirmNewPage">追加する</button></div>
   `;
   const row = document.getElementById("newPageSourceRow");
@@ -4455,10 +4801,20 @@ function openRemovePageFinalConfirm(target) {
   `;
   document.getElementById("cancelRemovePage2").addEventListener("click", closeModal);
   document.getElementById("confirmRemovePage2").addEventListener("click", async () => {
+    const rmBtn = document.getElementById("confirmRemovePage2");
+    rmBtn.disabled = true; // 確認の待ち中に、二重に押されないようにする
+    // その画面にマイクのボタンがあるときは、ミュートのまま取り残されないか確認する
+    const micOk = await prepareMicBeforeChange(
+      tiles.filter((t) => (t.pageIndex || 0) === target),
+      tiles.filter((t) => (t.pageIndex || 0) !== target),
+      "remove"
+    );
+    if (!micOk) { rmBtn.disabled = false; return; }
     const res = await window.api.removePage(target);
     closeModal();
     if (res && res.error) { showToast(res.error); return; }
-    showToast(`画面${target + 1}を削除しました`);
+    const reserveMsg = await reserveMicAfterChange(micOk); // 削除が行われたあとで、つながっていないマイクを予約に入れる
+    showToast(`画面${target + 1}を削除しました` + (reserveMsg ? "　" + reserveMsg : ""));
   });
   overlayEl.classList.add("show");
 }
@@ -4466,14 +4822,14 @@ function openRemovePageFinalConfirm(target) {
 // ---------- 初期化（リセット）確認 ----------
 function openConfirmReset() {
   modalBodyEl.innerHTML = `
-    <p style="font-size:14px;color:var(--text);margin-bottom:18px;">本当にすべて初期化しますか？<br>追加したボタン・ショートカットキー・見た目の設定がすべて消え、元に戻せません。</p>
+    <p style="font-size:14px;color:var(--text);margin-bottom:18px;">本当にすべて初期化しますか？<br>追加したボタン・ショートカットキー・見た目の設定がすべて消え、元に戻せません。<br>ボタンにひもづくマイクのミュートも解除します。</p>
     <div class="modal-actions"><button class="btn default" id="cancelReset">キャンセル</button><button class="btn danger" id="confirmReset">初期化する</button></div>
   `;
   document.getElementById("cancelReset").addEventListener("click", closeModal);
   document.getElementById("confirmReset").addEventListener("click", async () => {
-    await window.api.resetAll();
+    const resetResult = await window.api.resetAll();
     tiles = [];
-    settings = { ...DEFAULT_SETTINGS };
+    settings = { ...DEFAULT_SETTINGS, launchAtLogin: true }; // 初期化したときは、自動起動もONに戻る（本体側と同じ）
     currentPage = 0;
     activePage = WINDOW_PAGE_INDEX; // 初期化でページが1つに戻るため、メイン以外はclampActivePage()で自動的に閉じる
     lastClampNotice = null;
@@ -4482,7 +4838,14 @@ function openConfirmReset() {
     closeModal();
     closeSettingsPanel();
     renderGrid();
-    showToast("初期化しました");
+    let resetMsg = "初期化しました";
+    if (resetResult && resetResult.micFailed) resetMsg += "。マイクのミュートを解除できなかったため、タスクトレイのLaunch-Kから「すべてのマイクのミュートを解除」を押してください";
+    if (resetResult && Array.isArray(resetResult.reserved) && resetResult.reserved.length) {
+      resetMsg += resetResult.reserved.length === 1
+        ? `。接続されていないマイク（${resetResult.reserved[0] || "名前なし"}）を、ミュート解除の予約に入れました`
+        : `。接続されていないマイク${resetResult.reserved.length}台を、ミュート解除の予約に入れました`;
+    }
+    showToast(resetMsg);
   });
   overlayEl.classList.add("show");
 }

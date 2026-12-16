@@ -190,14 +190,14 @@ async function l0IconFor(t, icons, images) {
 }
 
 // スマホに渡す「いまの状態」：スピーカー・マイクのミュートと、サウンドボタンごとの「止まっているか」（true=オフ＝止まっている）
-function l0MicWire(st) { return (st === "muted" || st === "open" || st === "partial" || st === "unknown" || st === "none" || st === "unselected") ? st : false; }
+function l0MicWire(st) { return (st === "muted" || st === "open" || st === "partial" || st === "unknown" || st === "none" || st === "none_muted" || st === "unselected") ? st : false; } // none_muted＝つながっていない（最後に確認したときは、ミュート中）
 function l0States() {
   const s = { speaker: audioMuteState.speaker, timer: !!timerOpen }; // timer：PCでタイマー画面が開いているか（開いている間、スマホのタイマーのボタンも暗くする）
   for (const t of tiles) {
     if (t && t.type === "sound" && L0_SAFE_ID_RE.test(String(t.id))) s["snd:" + String(t.id)] = !isSoundPlaying(t);
     // マイクはボタンごと。スマホに「ミュート中」と見せるのは、確認できたときだけ。
     // 文字で渡す：muted（全部ミュート）／open（開いている）／partial（一部だけ開いている）／unknown（確認できない）／none（未接続）／unselected（マイク未選択）。まだ読んでいないときなどは false。
-    if (isMicTile(t) && L0_SAFE_ID_RE.test(String(t.id))) s["mic:" + String(t.id)] = l0MicWire(micState(t));
+    if (isMicTile(t) && L0_SAFE_ID_RE.test(String(t.id))) { let ms = micState(t); if (ms === "none" && micLastMutedOf(t)) ms = "none_muted"; s["mic:" + String(t.id)] = l0MicWire(ms); }
   }
   return s;
 }

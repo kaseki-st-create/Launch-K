@@ -4,5 +4,6 @@ const { contextBridge, ipcRenderer } = require("electron");
 contextBridge.exposeInMainWorld("shortcutsApi", {
   getData: () => ipcRenderer.invoke("shortcuts:getData"),
   setAlwaysOnTop: (val) => ipcRenderer.send("shortcuts:setAlwaysOnTop", !!val),
+  minimize: () => ipcRenderer.send("shortcuts:minimize"),
   close: () => ipcRenderer.send("shortcuts:close"),
 });

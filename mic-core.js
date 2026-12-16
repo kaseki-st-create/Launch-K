@@ -128,15 +128,43 @@
     return list.some((d) => d.muted !== true) ? "mute" : "unmute";
   }
 
+  // 「マイク（すべてまとめて）」ボタンは、廃止した。古いデータにあるこのボタンは、「マイク（1台ずつ）」のマイク未選択（グレー表示）に変える。
+  // 名前・アイコン・ショートカットキー・場所は、そのまま残す。マルチ操作の中の「すべてまとめて」は、取り除く。
+  // 戻り値：{ tiles, changed, convertedTiles, removedSubs, multiNames }
+  function convertLegacyAllMic(tiles) {
+    const res = { tiles: Array.isArray(tiles) ? tiles : [], changed: false, convertedTiles: 0, removedSubs: 0, multiNames: [] };
+    if (!Array.isArray(tiles)) return res;
+    res.tiles = tiles.map((t) => {
+      if (!t || typeof t !== "object") return t;
+      if (t.type === "mic") {
+        const next = Object.assign({}, t, { type: "micdev", micDeviceId: "", micDeviceName: "" });
+        delete next.micExcludeIds;
+        delete next.autoMute;
+        res.changed = true; res.convertedTiles += 1;
+        return next;
+      }
+      if (t.type === "multi" && Array.isArray(t.subActions) && t.subActions.some((x) => x && x.type === "mic")) {
+        const kept = t.subActions.filter((x) => !(x && x.type === "mic"));
+        res.changed = true; res.removedSubs += t.subActions.length - kept.length;
+        res.multiNames.push(String(t.name || "（名前なし）").slice(0, 40));
+        return Object.assign({}, t, { subActions: kept });
+      }
+      return t;
+    });
+    return res;
+  }
+
   // タイルの保存前の検査・整形（メインプロセスの tiles:save で必ず通す＝画面の外から来た値も、ここで止める）
   //  ・micdev：デバイスIDの形を検査／別のボタンと同じデバイスを選んでいたら、後のほうの紐付けを外す（全画面を通して1デバイス＝1ボタン）
   //  ・mic：まとめてミュートから外すデバイスのIDリストを検査
   // 戻り値：{ tiles, changed, cleared:[{id, reason}] }
-  function sanitizeMicTiles(tiles) {
-    if (!Array.isArray(tiles)) return { tiles: [], changed: false, cleared: [] };
+  function sanitizeMicTiles(tiles0) {
+    if (!Array.isArray(tiles0)) return { tiles: [], changed: false, cleared: [], legacy: null };
+    const conv = convertLegacyAllMic(tiles0); // 古い画面から「すべてまとめて」が送られてきても、ここで変える
+    const tiles = conv.tiles;
     const used = new Set();
     const cleared = [];
-    let changed = false;
+    let changed = conv.changed;
     const out = tiles.map((t) => {
       if (!t || typeof t !== "object") return t;
       if (t.type === "micdev") {
@@ -150,8 +178,7 @@
         } else if (rawId !== undefined && rawId !== "") { next.micDeviceId = ""; touched = true; }
         const nm = cleanName(t.micDeviceName);
         if (t.micDeviceName !== undefined && nm !== t.micDeviceName) { next.micDeviceName = nm; touched = true; }
-        const am = t.autoMute === true;
-        if (t.autoMute !== undefined && t.autoMute !== am) { next.autoMute = am; touched = true; }
+        if (t.autoMute !== undefined) { delete next.autoMute; touched = true; } // 「つないだ瞬間に自動でミュート」は廃止（古い設定は取り除く）
         if (touched) { changed = true; return next; }
         return t;
       }
@@ -170,7 +197,33 @@
       }
       return t;
     });
-    return { tiles: out, changed, cleared };
+    return { tiles: out, changed, cleared, legacy: conv.changed ? { tiles: conv.convertedTiles, subs: conv.removedSubs, multi: conv.multiNames } : null };
+  }
+
+  // ボタンの一覧から、マイクに紐づくものを集める（画面・本体で同じ判断をするため、ここに置く）
+  //   ids：1台用ボタンのマイクID／allGroups：「すべてのマイクまとめて」ボタン（マルチ操作の中も含む）の除外リスト
+  //   マルチ操作の中の「1台用」は、保存のときに取り除かれる（sanitizeMicTiles）ので、数えない。
+  function micSpecOf(list) {
+    const ids = new Set();
+    const groups = [];
+    const visit = (t, inSub) => {
+      if (!t || typeof t !== "object") return;
+      if (t.type === "micdev") { if (!inSub && typeof t.micDeviceId === "string" && t.micDeviceId) ids.add(t.micDeviceId); }
+      else if (t.type === "mic") groups.push((Array.isArray(t.micExcludeIds) ? t.micExcludeIds : []).filter((x) => typeof x === "string"));
+    };
+    for (const t of Array.isArray(list) ? list : []) {
+      visit(t, false);
+      if (t && Array.isArray(t.subActions)) t.subActions.forEach((x) => visit(x, true));
+    }
+    return { ids: Array.from(ids), allGroups: groups };
+  }
+  // removedTiles＝なくなる（または変わる前の）ボタン、remainingTiles＝そのあとに残る（または変わったあとの）ボタン。
+  // countAllTiles＝残る「全マイクまとめて」ボタンも「まだ操作できる」と数えるか（編集・読み込みでは true。削除では数えず、安全側で確認する）
+  function micRemovalSpec(removedTiles, remainingTiles, countAllTiles) {
+    const gone = micSpecOf(removedTiles);
+    if (!gone.ids.length && !gone.allGroups.length) return null; // マイクのボタンがなくなるのではない
+    const rest = micSpecOf(remainingTiles);
+    return { ids: gone.ids, allGroups: gone.allGroups, keepIds: rest.ids, keepGroups: countAllTiles ? rest.allGroups : [] };
   }
 
   // 設定画面で、別のボタンが使用中のデバイスID → そのボタンの名前
@@ -191,5 +244,5 @@
     return hits.length === 1 ? hits[0] : null;
   }
 
-  return { STATE, FF, MAX_ID_LEN, MAX_NAME_LEN, isSafeDeviceId, cleanName, isInternal, displayName, isActive, isVirtual, isDigital, isMicLike, kindLabel, stateLabel, allMicTargets, aggregate, planToggle, sanitizeMicTiles, usedByOthers, rematchByName };
+  return { STATE, FF, MAX_ID_LEN, MAX_NAME_LEN, isSafeDeviceId, cleanName, isInternal, displayName, isActive, isVirtual, isDigital, isMicLike, kindLabel, stateLabel, allMicTargets, aggregate, planToggle, sanitizeMicTiles, convertLegacyAllMic, micSpecOf, micRemovalSpec, usedByOthers, rematchByName };
 });

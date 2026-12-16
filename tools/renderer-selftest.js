@@ -89,8 +89,14 @@ console.log("[ハンバーガーメニューの並び]");
 {
   const a = src.indexOf("function renderSettingsPanel");
   const body = src.slice(a, src.indexOf("\nfunction ", a + 10));
-  const iPhone = body.indexOf("📱 スマホから操作"), iFirst = body.indexOf("タイトル（Launch-K）を表示"), iShift = body.indexOf("画面切替");
-  ok(iPhone > 0 && iPhone < iFirst && iFirst < iShift, "「スマホから操作」が最上部、そのあとに、ほかの設定");
+  const iPhone = body.indexOf("📱 スマホから操作"), iShort = body.indexOf("<h3>⌨ ショートカット</h3>"), iMic = body.indexOf("<h3>🎤 マイクの記録</h3>"), iShift = body.indexOf("画面切替");
+  const iBackup = body.indexOf("<h3>バックアップ</h3>"), iStart = body.indexOf("<h3>起動と表示</h3>"), iTitle = body.indexOf("タイトル（Launch-K）を表示"), iLogin = body.indexOf('id="loginChk"'), iDanger = body.indexOf("危険な操作");
+  ok(iPhone > 0 && iPhone < iShort && iShort < iMic && iMic < iShift, "「スマホから操作」が最上部、そのあとに、ショートカット・マイクの記録の枠、ほかの設定");
+  ok(iBackup > 0 && iBackup < iStart && iStart < iTitle && iTitle < iLogin && iLogin < iDanger, "「起動と表示」（タイトル表示・自動起動）は、バックアップの枠の下、危険な操作の上");
+  ok(/<div class="settings-section boxed">\s*<h3>⌨ ショートカット<\/h3>/.test(body) && /<div class="settings-section boxed">\s*<h3>🎤 マイクの記録<\/h3>/.test(body) && /<div class="settings-section boxed">\s*<h3>起動と表示<\/h3>/.test(body), "ショートカット・マイクの記録・起動と表示は、それぞれ枠（boxed）で囲まれている");
+  ok(/id="micNotifyStartChk"/.test(body) && /id="micNotifyConnectChk"/.test(body) && body.indexOf("micNotifyStartChk") > iMic && body.indexOf("micNotifyConnectChk") < iShift, "通知のON/OFF（起動時・つながったとき）は、マイクの記録の枠の中にある");
+  ok(/micNotifyOnStart !== false \? "checked"/.test(body) && /micNotifyOnConnect !== false \? "checked"/.test(body), "通知は、初期設定で、両方ON");
+  ok(body.indexOf("ONにすると、PCの起動時にミュートが残っていれば自動で解除します。") > iLogin, "自動起動の下に、1行の説明がある");
   ok(/<div class="settings-section boxed">\s*<h3>📱 スマホから操作<\/h3>/.test(body), "「スマホから操作」は枠（boxed）で囲まれている");
   ok((body.match(/id="launch0OpenBtn"/g) || []).length === 1, "Launch-0のボタンは1つ（重複なし）");
   ok(body.indexOf("ショートカットキー Ctrl+Shift+Alt+K で開くことが可能。") > 0 && body.indexOf("でも開けます") < 0, "Launch-0の説明が「で開くことが可能。」になっている");
