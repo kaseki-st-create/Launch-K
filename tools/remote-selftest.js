@@ -124,7 +124,7 @@ const has = (events, type) => events.some((e) => e.type === type);
     c.remote.shutdown("closed");
   }
 
-  console.log("[スマホが裏に回っている：3分お知らせ → 5分注意 → 15分でロック → 30分で切断]");
+  console.log("[スマホが裏に回っている：3分お知らせ → 5分注意 → 15分でロック → 60分で切断]");
   {
     R.resetPassState(); const ev = [];
     const c = await newConnection(rec, ev);
@@ -134,21 +134,23 @@ const has = (events, type) => events.some((e) => e.type === type);
     ok(!has(ev, "caution"), "3分の時点では、まだ注意は出ない");
     await advance(2 * 60 * 1000);
     ok(has(ev, "caution") && last(ev, "caution").kind === "hidden", "5分：注意（カウントダウン付き）");
-    ok(Math.abs((last(ev, "caution").dropAt - Date.now()) - 25 * 60 * 1000) < 40 * 1000, "切断までの残りは、約25分");
+    ok(Math.abs((last(ev, "caution").dropAt - Date.now()) - 55 * 60 * 1000) < 40 * 1000, "切断までの残りは、約55分");
     await advance(11 * 60 * 1000);
     ok(has(ev, "locked"), "15分超：ロック（戻ったときにLaunch-pass）");
     const p = await call(c.port, "POST", "/api/ping", { hidden: false }, c.sid);
     ok(p.json.locked === true, "戻ったスマホには、ロック中と伝わる");
     c.remote.shutdown("closed");
-    // 画面が裏に回ったまま30分（戻らない）
+    // 画面が裏に回ったまま60分（戻らない）
     const ev3 = []; const c3 = await newConnection(rec, ev3);
     await call(c3.port, "POST", "/api/ping", { hidden: true }, c3.sid);
     await advance(31 * 60 * 1000);
-    ok(has(ev3, "ended") && ["phone-hidden", "timeout"].includes(last(ev3, "ended").reason), "戻らないまま30分で自動切断");
+    ok(!has(ev3, "ended"), "31分では、まだ切断しない");
+    await advance(30 * 60 * 1000);
+    ok(has(ev3, "ended") && ["phone-hidden", "timeout", "idle"].includes(last(ev3, "ended").reason), "戻らないまま60分で自動切断");
     c3.remote.shutdown("closed");
   }
 
-  console.log("[通信が途切れている：3分お知らせ → 5分注意 → 30分で切断]");
+  console.log("[通信が途切れている：3分お知らせ → 5分注意 → 60分で切断]");
   {
     R.resetPassState(); const ev = [];
     const c = await newConnection(rec, ev);
@@ -157,7 +159,9 @@ const has = (events, type) => events.some((e) => e.type === type);
     const t = await call(c.port, "POST", "/api/tap", { tile: "t1", seq: 5 }, c.sid);
     ok(t.status === 409, "途切れ中は操作を受け付けない");
     await advance(26 * 60 * 1000);
-    ok(has(ev, "ended") && last(ev, "ended").reason === "timeout", "30分で自動切断");
+    ok(!has(ev, "ended"), "31分では、まだ切断しない");
+    await advance(30 * 60 * 1000);
+    ok(has(ev, "ended") && ["timeout", "idle"].includes(last(ev, "ended").reason), "60分で自動切断");
     c.remote.shutdown("closed");
   }
 
@@ -215,6 +219,35 @@ const has = (events, type) => events.some((e) => e.type === type);
     r = await call(c.port, "POST", "/api/ping", { hidden: false }, c.sid, "bad tab!");
     ok(r.status === 409, "形式の合わないタブ識別子は、有効なタブにならない");
     c.remote.shutdown("closed");
+  }
+  console.log("[v1.3.0：切断の理由・注意の出し直し・警告の再表示]");
+  {
+    R.resetPassState(); let ev = []; let c = await newConnection(rec, ev);
+    c.remote.shutdown("closed"); await sleep(200);
+    let r = await call(c.port, "POST", "/api/ping", {}, c.sid);
+    ok(r.status === 401 && r.json.reason === "closed", "PCで閉じたあとでも、スマホに理由が届く");
+    let dead = false; try { await call(c.port, "POST", "/api/ping", {}, "0".repeat(48)); } catch (e) { dead = true; }
+    ok(dead, "違う接続番号には、何も返さない");
+    c.remote.shutdown("app-quit"); await sleep(200);
+    dead = false; try { await call(c.port, "POST", "/api/ping", {}, c.sid); } catch (e) { dead = true; }
+    ok(dead, "アプリ終了では、窓口を残さない");
+
+    ev = []; c = await newConnection(rec, ev);
+    await advanceAlive(c, 16 * 60 * 1000);
+    await call(c.port, "POST", "/api/ping", { hidden: true }, c.sid); await advance(6 * 60 * 1000);
+    const n = ev.length;
+    await call(c.port, "POST", "/api/ping", { hidden: false }, c.sid); await sleep(1250);
+    ok(ev.slice(n).some((e) => e.type === "idle-caution"), "裏から戻ったあと、PCの無操作の注意が出し直される");
+    r = await call(c.port, "POST", "/api/ping", { hidden: false }, c.sid);
+    ok(r.json.warn && r.json.warn.idleLock > 0 && r.json.warn.max === 0, "pingの返事で、無操作の注意の残りが分かる");
+    c.remote.shutdown("app-quit");
+
+    ev = []; c = await newConnection(rec, ev);
+    for (let i = 0; i < 17; i++) { off += 10 * 60 * 1000; await call(c.port, "POST", "/api/page", { page: 0 }, c.sid); await sleep(1100); }
+    off += 5.5 * 60 * 1000; await call(c.port, "POST", "/api/page", { page: 0 }, c.sid); await sleep(1250);
+    r = await call(c.port, "POST", "/api/ping", {}, c.sid);
+    ok(has(ev, "warn") && r.json.warn.max > 200 && r.json.warn.max <= 300, "最大時間の警告は5分前から出て、pingでも分かる");
+    c.remote.shutdown("app-quit");
   }
   console.log(`\n${pass} 件成功 / ${fail} 件失敗`);
   process.exit(fail ? 1 : 0);

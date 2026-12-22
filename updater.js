@@ -203,8 +203,16 @@ async function installNow() {
   }
 }
 
+let restartPromptDeferred = false; // Launch-0を開いていたため、後回しにした再起動の案内
+function onRemoteClosed() {
+  if (restartPromptDeferred && state === "downloaded" && !installing) promptRestart();
+}
+
 async function promptRestart() {
   if (restartPromptOpen) return;
+  // スマホ接続中（Launch-0を開いている間）は出さない。スマホから送ったEnterキーが「今すぐ再起動」に当たると、接続が切れるため。
+  if (typeof ctx.isRemoteActive === "function" && ctx.isRemoteActive()) { restartPromptDeferred = true; return; }
+  restartPromptDeferred = false;
   restartPromptOpen = true;
   restartPromptDismissed = false;
   try {
@@ -384,4 +392,4 @@ function getUpdateLogPath() {
   return null;
 }
 
-module.exports = { init, checkNow, log, logError, getUpdateLogPath, takeUpdatedNotice };
+module.exports = { init, onRemoteClosed, checkNow, log, logError, getUpdateLogPath, takeUpdatedNotice };

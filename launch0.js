@@ -102,10 +102,10 @@ function l0RouteText(r) {
 const L0_REASONS = {
   "user-pc": "PCで切断しました",
   "user-phone": "スマホから切断されました",
-  timeout: "通信が30分途切れたため切断しました",
+  timeout: "通信が60分途切れたため切断しました",
   idle: "60分間操作がなかったため切断しました",
   maxtime: "最大の接続時間に達したため切断しました",
-  "phone-hidden": "スマホの画面が30分間裏に回っていたため切断しました",
+  "phone-hidden": "スマホの画面が60分間裏に回っていたため切断しました",
   "pc-sleep": "PCのスリープ・休止が30分を超えたため切断しました",
   "pc-lock": "PCの画面ロックが30分を超えたため切断しました",
   "pass-fails": "Launch-passを3回続けて間違えたため切断しました",
@@ -467,7 +467,7 @@ function l0Render() {
         <button class="btn primary dialog-default" id="l0Allow" title="Enterキーでも許可できます">許可</button>
       </div>`;
   } else if (l0.phase === "active") {
-    const warn = l0.warn ? `<div class="l0-warn">まもなく自動で切断します。 <button class="btn primary" id="l0Extend">このまま続ける</button></div>` : "";
+    const warn = l0.warn ? `<div class="l0-warn">最大の接続時間まで、あと <b id="l0MaxLeft">${l0Fmt(l0.warn.at - Date.now())}</b> で自動的に切断します。 <button class="btn primary" id="l0ExtendMax">このまま続ける</button></div>` : "";
     const whoHtml = l0.peer
       ? `${escapeHtml(l0.peer.name || "")}（${l0Acct(l0.peer.login || "")}）`
       : escapeHtml(`${l0DeviceName(l0.device && l0.device.ua)}（${l0.device ? l0.device.ip : ""}）`);
@@ -524,7 +524,9 @@ function l0Bind() {
   on("l0Back", async () => { await window.api.l0Stop(); l0.phase = "select"; l0.creds = null; l0.notice = ""; l0Render(); });
   on("l0Allow", () => window.api.l0Approve(true));
   on("l0Deny", () => window.api.l0Approve(false));
-  on("l0Extend", () => { l0.warn = null; window.api.l0Extend(); l0Render(); });
+  const keep = () => { l0.warn = null; window.api.l0Extend(); l0Render(); };
+  on("l0Extend", keep);
+  on("l0ExtendMax", keep);
   on("l0Pause", () => { l0.paused = !l0.paused; window.api.l0Pause(l0.paused); l0Render(); });
   on("l0Disconnect", async () => {
     const r = await window.api.l0Disconnect();
@@ -548,10 +550,11 @@ function l0UpdateLive() {
     set("l0PhonePage", l0.phonePage === null ? "-" : "画面" + (l0.phonePage + 1));
     set("l0Last", l0.last ? "画面" + l0.last.page + "「" + l0.last.name + "」 " + l0.last.at : "まだありません");
     set("l0StatusText", l0StatusText());
+    if (l0.warn) set("l0MaxLeft", l0Fmt(l0.warn.at - Date.now()));
     if (l0.caution || l0.idleCaution) set("l0CautionLeft", l0Fmt(l0CautionLeftMs()));
     if (l0.caution) {
       // 応答がなくなってから15分を超えると、戻ったときにLaunch-passが必要になる
-      const gone = Date.now() - (l0.caution.dropAt - 30 * 60 * 1000);
+      const gone = Date.now() - l0.caution.since;
       set("l0CautionNote", gone >= 15 * 60 * 1000 ? "（戻ったときに、Launch-passが必要です）" : "（15分を超えると、戻ったときにLaunch-passが必要です）");
     }
     const dot = document.getElementById("l0Dot");
@@ -685,7 +688,7 @@ function l0OnEvent(e) {
     case "hidden": l0.hiddenInfo = { since: Number(e.since) || Date.now(), dropAt: Number(e.dropAt) || 0 }; if (l0.phase === "active") l0Render(); break;
     case "hidden-end": l0.hiddenInfo = null; if (l0.phase === "active") l0Render(); break;
     case "phone-page": l0.phonePage = e.page; l0UpdateLive(); break;
-    case "caution": l0.caution = { kind: e.kind, dropAt: Number(e.dropAt) || 0 }; if (l0.phase === "active") l0Render(); break;
+    case "caution": l0.caution = { kind: e.kind, since: Number(e.since) || Date.now(), dropAt: Number(e.dropAt) || 0 }; if (l0.phase === "active") l0Render(); break;
     case "idle-caution": l0.idleCaution = { phase: e.phase, at: Number(e.at) || 0 }; if (l0.phase === "active") l0Render(); break;
     case "caution-end": l0.caution = null; l0.idleCaution = null; if (l0.phase === "active") l0Render(); break;
     case "locked": l0.locked = { why: e.why || "" }; if (l0.phase === "active") l0Render(); break;
@@ -693,7 +696,7 @@ function l0OnEvent(e) {
     case "pass-fail": l0.notice = "スマホで、Launch-passの入力が違いました（" + e.count + "/" + e.max + "回）。"; if (l0.phase === "active") l0Render(); break;
     case "pcaway": l0.away = { kind: e.kind, since: Number(e.since) || Date.now(), dropAt: Number(e.dropAt) || 0 }; if (l0.phase === "active") l0Render(); break;
     case "pcback": l0.away = null; if (e.locked) l0.locked = l0.locked || { why: "pc" }; if (l0.phase === "active") l0Render(); break;
-    case "warn": l0.warn = { kind: e.kind }; if (l0.phase === "active") l0Render(); break;
+    case "warn": l0.warn = { kind: e.kind, at: Date.now() + (Number(e.secs) || 0) * 1000 }; if (l0.phase === "active") l0Render(); break;
     case "extended": l0.warn = null; if (l0.phase === "active") l0Render(); break;
     case "tap": l0RunTap(e); break;
     default: break;

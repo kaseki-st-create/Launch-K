@@ -31,22 +31,24 @@ const WAIT_IDLE_MS = 90 * 1000;         // QRを出してから、誰も接続�
 const OTP_MAX_FAILS = 3;                // 間違えてよい回数（QRを出している間の合計。超えたらQRとパスワードを作り直す）
 const APPROVAL_TIMEOUT_MS = 20 * 1000;  // PCの許可待ちの最大時間
 // ---- 時間の方針（v1.2.7）----
-//  通信が途切れている・スマホの画面が裏に回っている：3分でお知らせ、5分で「注意」（自動切断までのカウントダウン付き）、15分を超えると戻ったときにLaunch-passが必要、30分で自動切断。
-//  PCのスリープ・休止・画面ロック：同じ時間割（スマホは自分の時計で数える。PCが寝ている間はPCから送れないため）。
+//  通信が途切れている・スマホの画面が裏に回っている：3分でお知らせ、5分で「注意」（自動切断までのカウントダウン付き）、15分を超えると戻ったときにLaunch-passが必要、60分で自動切断（v1.3.0。無操作60分が先に来るため、実質は最後の操作から60分）。
+//  PCのスリープ・休止・画面ロック：切断は30分。お知らせ・注意・Launch-passは同じ時間割（スマホは自分の時計で数える。PCが寝ている間はPCから送れないため）。
 //  無操作：15分で「注意」（あと何分でLaunch-passが必要になるか）、30分でLaunch-passが必要、60分で自動切断。
 const NOTICE_MS = 3 * 60 * 1000;        // お知らせ（途切れ・裏に回っている）
 const CAUTION_MS = 5 * 60 * 1000;       // 注意（切断までのカウントダウン付き）
 const AWAY_LOCK_MS = 15 * 60 * 1000;    // これを超えて戻ったとき（またはPCの復帰時）は、Launch-passが必要
-const AWAY_LIMIT_MS = 30 * 60 * 1000;   // これを超えたら自動切断
+const AWAY_LIMIT_MS = 30 * 60 * 1000;   // PCのスリープ・休止・画面ロックが、これを超えたら自動切断
+const GAP_LIMIT_MS = 60 * 60 * 1000;    // スマホの途切れ・画面が裏に回っている状態が、これを超えたら自動切断
 const STALE_AFTER_MS = NOTICE_MS;       // これだけ応答が無いと「通信が途切れている」扱い（お知らせ）。スマホ側（mobile.html の STALE_MS）と同じ値にする
-const DROP_AFTER_MS = AWAY_LIMIT_MS;    // これだけ応答が無いと切断（30分。スマホ側の LOST_MS と同じ値）
+const DROP_AFTER_MS = GAP_LIMIT_MS;     // これだけ応答が無いと切断（60分。スマホ側の LOST_MS と同じ値）
 const IDLE_CAUTION_MS = 15 * 60 * 1000; // 無操作：注意を出す（あとでLaunch-passが必要になるお知らせ）
 const IDLE_LOCK_MS = 30 * 60 * 1000;    // 無操作：この時間を超えると、スマホのボタンが使えなくなり、Launch-passが必要
 const IDLE_LIMIT_MS = 60 * 60 * 1000;   // 無操作で自動切断（60分）
 const MAX_SESSION_MS = 3 * 60 * 60 * 1000; // 最大接続時間
-const WARN_BEFORE_MS = 60 * 1000;       // 自動切断の何ミリ秒前に警告するか
+const WARN_BEFORE_MS = 5 * 60 * 1000;   // 最大接続時間の何ミリ秒前に警告するか
+const FAREWELL_MS = GAP_LIMIT_MS + 5 * 60 * 1000; // 切断の理由をスマホに返すためだけの窓口を、開いておく時間
 const HIDDEN_WARN_MS = NOTICE_MS;  // スマホの画面が裏に回ったまま、これを超えたらPC側にお知らせ（3分）
-const HIDDEN_LIMIT_MS = AWAY_LIMIT_MS; // スマホの画面が裏に回ったまま、これを超えたら切断（30分）
+const HIDDEN_LIMIT_MS = GAP_LIMIT_MS; // スマホの画面が裏に回ったまま、これを超えたら切断（60分）
 const TAP_MIN_GAP_MS = 100;             // 全ボタン共通の最短間隔
 const TAP_SAME_TILE_GAP_MS = 220;       // 同じボタンの最短間隔
 const TAP_BURST_COUNT = 30;             // 受け付けたタップがこの回数を
@@ -163,6 +165,63 @@ function createRemote(opts) {
   let peerChecking = false, lastPeerCheck = 0, waitFails = 0;
 
   function now() { return Date.now(); }
+
+  // ---------- 切断の理由を伝える窓口 ----------
+  // Launch-0を閉じるとサーバーも止まるため、その時つながっていなかったスマホには、理由が届かない。
+  // そこで、同じ番地に「直前に接続していたスマホ（同じ接続番号・同じIPアドレス）へ、理由だけを返す」窓口を残す。
+  // ページ・ボタンの一覧・操作は一切扱わない。理由を返したら、すぐ閉じる。
+  let farewell = null;     // { server, timer }
+  let farewellInfo = null; // { sid, ip, reason }
+  function rememberFarewell(s, reason) {
+    if (s && s.state === "active" && reason !== "user-phone" && reason !== "app-quit") farewellInfo = { sid: s.sid, ip: s.ip, reason };
+  }
+  function stopFarewell() {
+    const f = farewell;
+    if (!f) return;
+    farewell = null;
+    clearTimeout(f.timer);
+    try { f.server.close(); } catch (e) { /* 無視 */ }
+    try { if (typeof f.server.closeAllConnections === "function") f.server.closeAllConnections(); } catch (e) { /* 無視 */ }
+  }
+  function startFarewell(host, listenPort, info) {
+    stopFarewell();
+    const f = { server: null, timer: null };
+    f.server = http.createServer((req, res) => {
+      try {
+        const q = new URL(req.url, "http://x").searchParams.get("sid");
+        const sid = String(req.headers["x-sid"] || q || "");
+        if (normAddr(req.socket.remoteAddress) !== info.ip || !safeEq(sid, info.sid)) { req.socket.destroy(); return; }
+        res.setHeader("Connection", "close");
+        json(res, 401, { ok: false, error: "session", reason: info.reason });
+        if (farewell === f) { clearTimeout(f.timer); f.timer = setTimeout(stopFarewell, 5000); if (f.timer.unref) f.timer.unref(); }
+      } catch (e) { try { req.socket.destroy(); } catch (e2) { /* 無視 */ } }
+    });
+    f.server.on("error", () => { if (farewell === f) stopFarewell(); });
+    f.server.on("clientError", (err, socket) => { try { socket.destroy(); } catch (e) { /* 無視 */ } });
+    f.server.maxConnections = 8;
+    f.server.headersTimeout = 15000;
+    f.server.requestTimeout = 15000;
+    f.server.listen(listenPort, host);
+    f.server.unref();
+    f.timer = setTimeout(stopFarewell, FAREWELL_MS);
+    if (f.timer.unref) f.timer.unref();
+    farewell = f;
+  }
+  // このまま何も起きなければ、自動で切断する時刻（途切れ・無操作・最大時間のうち、いちばん早いもの）
+  function cutAt(s, gapSince) { return Math.min(gapSince + GAP_LIMIT_MS, s.lastActivity + IDLE_LIMIT_MS, s.maxDeadline); }
+  // いま出ているはずの警告（残り秒。0は警告なし）。お知らせを受け取り損ねたスマホが、あとから表示できるようにする
+  function warnState(s) {
+    const t = now();
+    const idle = t - s.lastActivity;
+    const secs = (ms) => Math.max(0, Math.ceil(ms / 1000));
+    const caution = idle >= IDLE_CAUTION_MS;
+    const maxLeft = s.maxDeadline - t;
+    return {
+      idleLock: caution && !s.needPass ? secs(IDLE_LOCK_MS - idle) : 0,
+      idleCut: caution && s.needPass ? secs(IDLE_LIMIT_MS - idle) : 0,
+      max: s.maxDeadline && maxLeft <= WARN_BEFORE_MS ? secs(maxLeft) : 0,
+    };
+  }
 
   // ---------- 送信 ----------
   function sseWrite(res, obj) {
@@ -393,6 +452,7 @@ function createRemote(opts) {
       try { s.sse.end(); } catch (e) { /* 無視 */ }
     }
     if (s) lastEnded = { sid: s.sid, ip: s.ip, reason, at: now() };
+    rememberFarewell(s, reason);
     session = null;
     phase = "idle";
     emit({ type: "ended", reason });
@@ -677,8 +737,9 @@ function createRemote(opts) {
         if (hidden && !s.hiddenSince) s.hiddenSince = now();
         if (!hidden) { s.hiddenSince = 0; if (s.hiddenWarned) { s.hiddenWarned = false; emit({ type: "hidden-end" }); } }
         // つながりが戻って、途切れ・裏に回っていた時間が注意の段階に入っていたら、PCの注意の表示を消す
-        if (s.cautioned && !s.stalled && !s.hiddenSince) { s.cautioned = false; emit({ type: "caution-end" }); }
-        return json(res, 200, { ok: true, paused: s.paused, state: s.state, locked: !!s.needPass, lockWhy: s.lockWhy || "", away: s.away ? { kind: s.away.kind, ago: Math.max(0, Math.round((now() - s.away.since) / 1000)) } : null });
+        // （このとき無操作の注意も一緒に消えるので、まだ注意の時間内なら、次の定期チェックで出し直す）
+        if (s.cautioned && !s.stalled && !s.hiddenSince) { s.cautioned = false; s.idlePhase = ""; emit({ type: "caution-end" }); }
+        return json(res, 200, { ok: true, paused: s.paused, state: s.state, locked: !!s.needPass, lockWhy: s.lockWhy || "", away: s.away ? { kind: s.away.kind, ago: Math.max(0, Math.round((now() - s.away.since) / 1000)) } : null, warn: s.state === "active" ? warnState(s) : null });
       });
     }
 
@@ -794,10 +855,10 @@ function createRemote(opts) {
     const gapSince = t - gapMs;
     const gapKind = s.hiddenSince && t - s.hiddenSince >= silent ? "hidden" : "stalled";
     // 3分：お知らせ（PCの画面に表示）
-    if (silent > STALE_AFTER_MS && !s.stalled) { s.stalled = true; emit({ type: "stalled", since: s.lastSeen, dropAt: s.lastSeen + DROP_AFTER_MS }); }
-    if (s.hiddenSince && t - s.hiddenSince > HIDDEN_WARN_MS && !s.hiddenWarned) { s.hiddenWarned = true; emit({ type: "hidden", since: s.hiddenSince, dropAt: s.hiddenSince + HIDDEN_LIMIT_MS }); }
+    if (silent > STALE_AFTER_MS && !s.stalled) { s.stalled = true; emit({ type: "stalled", since: s.lastSeen, dropAt: cutAt(s, s.lastSeen) }); }
+    if (s.hiddenSince && t - s.hiddenSince > HIDDEN_WARN_MS && !s.hiddenWarned) { s.hiddenWarned = true; emit({ type: "hidden", since: s.hiddenSince, dropAt: cutAt(s, s.hiddenSince) }); }
     // 5分：注意（自動で切断するまでのカウントダウン付き）
-    if (gapMs >= CAUTION_MS && !s.cautioned) { s.cautioned = true; emit({ type: "caution", kind: gapKind, since: gapSince, dropAt: gapSince + AWAY_LIMIT_MS, phase: "cut" }); }
+    if (gapMs >= CAUTION_MS && !s.cautioned) { s.cautioned = true; emit({ type: "caution", kind: gapKind, since: gapSince, dropAt: cutAt(s, gapSince), phase: "cut" }); }
     // 15分：戻ったときにLaunch-passが必要（先に印を付けておく。スマホは戻ったとき、入力画面になる）
     if (gapMs >= AWAY_LOCK_MS && !s.needPass) setLocked(s, gapKind);
     // 無操作・最大時間
@@ -972,9 +1033,15 @@ function createRemote(opts) {
   }
   function shutdown(reason) {
     // サーバーごと止める（Launch-0を閉じる・アプリ終了）。接続中ならスマホへお知らせしてから切る。
+    rememberFarewell(session, reason || "closed");
     if (session && session.sse) { sseWrite(session.sse, { type: "bye", reason: reason || "closed" }); try { session.sse.end(); } catch (e) { /* 無視 */ } }
     session = null;
+    const info = reason === "app-quit" ? null : farewellInfo;
+    const at = server ? { host: ip, port } : null;
+    farewellInfo = null;
     stopServer();
+    if (reason === "app-quit") stopFarewell();
+    else if (info && at) startFarewell(at.host, at.port, info);
   }
   function status() {
     return {
@@ -986,4 +1053,4 @@ function createRemote(opts) {
   return { start, approve, pause, extend, pcAway, pcBack, tapResult, pushState, disconnect, shutdown, status, isBusy, refreshCredentials: () => { if (phase === "waiting") renewAll("manual"); } };
 }
 
-module.exports = { createRemote, isTailnetAddr, makePassRecord, checkPass, resetPassState, PASS_RE, PASS_MAX_FAILS, PASS_COOLDOWN_MS, NOTICE_MS, CAUTION_MS, AWAY_LOCK_MS, AWAY_LIMIT_MS, IDLE_CAUTION_MS, IDLE_LOCK_MS, IDLE_LIMIT_MS, OTP_TTL_MS, OTP_GRACE_MS, WAIT_IDLE_MS, APPROVAL_TIMEOUT_MS, OTP_MAX_FAILS };
+module.exports = { createRemote, isTailnetAddr, makePassRecord, checkPass, resetPassState, PASS_RE, PASS_MAX_FAILS, PASS_COOLDOWN_MS, NOTICE_MS, CAUTION_MS, AWAY_LOCK_MS, AWAY_LIMIT_MS, GAP_LIMIT_MS, WARN_BEFORE_MS, IDLE_CAUTION_MS, IDLE_LOCK_MS, IDLE_LIMIT_MS, OTP_TTL_MS, OTP_GRACE_MS, WAIT_IDLE_MS, APPROVAL_TIMEOUT_MS, OTP_MAX_FAILS };

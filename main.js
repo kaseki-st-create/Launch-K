@@ -1038,6 +1038,7 @@ app.whenReady().then(() => {
   applyMicConfig(loadTiles(), { startup: true }); // 起動直後に、残っているミュートを自動で解除する（最初の1回だけ）
   updater.init({
     getParentWindow: () => mainWindow,
+    isRemoteActive: () => remoteActive, // スマホ接続中は、再起動の案内を後回しにする
     canShowProgressWindow: () => !remoteActive, // スマホ接続中・Launch-0を開いている間は、ゲージの窓は出さない（タスクバーの表示だけ）
     // 閉じてもトレイに残る作りなので、更新のための終了では、ウィンドウ・常駐プロセス・ショートカット登録を
     // すべて片付け、終わるまで待ってからインストーラーを起動する（使用中のファイルを残さないため）。
@@ -3105,6 +3106,7 @@ function closeLaunch0(reason, opts) {
     if (target.webContents.isLoading()) target.webContents.once("did-finish-load", notify);
     else notify();
   } catch (e) { /* 無視 */ }
+  try { updater.onRemoteClosed(); } catch (e) { /* 無視 */ } // 後回しにした更新の案内を出す
 }
 
 ipcMain.handle("launch0:open", () => {

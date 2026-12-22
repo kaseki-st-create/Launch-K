@@ -133,7 +133,7 @@ input.otp {
 #pcount { min-width: 44px; text-align: center; font-size: 13px; font-weight: 700; }
 #banner { position: absolute; left: 10px; right: 10px; top: 48px; z-index: 5; display: none; padding: 10px 12px; border-radius: 12px; background: #FFB238; color: #14161B; font-size: 13px; font-weight: 700; }
 #banner.on { display: block; }
-#banner button { margin-left: 8px; border: none; border-radius: 8px; padding: 6px 10px; font-weight: 700; background: #14161B; color: #FFB238; }
+#banner button { display: block; margin-top: 8px; border: none; border-radius: 8px; padding: 6px 10px; font-weight: 700; background: #14161B; color: #FFB238; }
 /* ロック画面（Launch-passの入力／PCがスリープ・ロック中）。入力キーと「切断」は、親指が届く下側に置く */
 #lockLayer { position: absolute; left: 0; right: 0; top: 46px; bottom: 0; z-index: 7; display: none; flex-direction: column; justify-content: space-between; padding: 12px 14px calc(14px + env(safe-area-inset-bottom)); background: rgba(14,16,20,0.92); }
 #lockLayer.on { display: flex; }
@@ -361,7 +361,7 @@ input.otp {
   var lastOkAt = Date.now(); // PCから最後に応答があった時刻
   var lostShown = false, probing = false, wdTimer = null;
   var bannerKind = "";
-  var STALE_MS = 180000, CAUTION_MS = 300000, LOST_MS = 1800000; // 無応答が、3分で「お知らせ」、5分で「注意」（切断までのカウントダウン付き）、30分で切断。PC側（remote.js の STALE_AFTER_MS・DROP_AFTER_MS）と同じ値にする
+  var STALE_MS = 180000, CAUTION_MS = 300000, LOST_MS = 3600000; // 無応答が、3分で「お知らせ」、5分で「注意」（切断までのカウントダウン付き）、60分で切断。PC側（remote.js の STALE_AFTER_MS・DROP_AFTER_MS）と同じ値にする
   var AWAY_NOTICE_S = 180, AWAY_CAUTION_S = 300, AWAY_LOCK_S = 900, AWAY_LIMIT_S = 1800; // PCのスリープ・ロック中の時間割（PCから送られた値で上書きされる）
   var PRE_LOST_MS = 25000;   // まだ操作画面になる前（PCの許可待ちなど）に、PCから応答が無いまま、これだけたったら確認する
   var PROBE_MS = 5000;       // パスワード入力画面で、PCがまだ待っているかを確かめる間隔
@@ -375,11 +375,11 @@ input.otp {
   var REASONS = {
     "user-pc": "PCで切断されました。",
     "user-phone": "切断しました。",
-    "timeout": "通信が30分途切れたため、切断しました。",
+    "timeout": "通信が60分途切れたため、切断しました。",
     "idle": "60分間操作がなかったため、切断しました。",
     "pass-fails": "Launch-passを3回続けて間違えたため、切断しました。",
     "maxtime": "最大の接続時間に達したため、切断しました。",
-    "phone-hidden": "画面を30分間開いていなかったため、切断しました。",
+    "phone-hidden": "画面を60分間開いていなかったため、切断しました。",
     "pc-sleep": "PCのスリープ・休止が30分を超えたため、切断しました。",
     "pc-lock": "PCの画面ロックが30分を超えたため、切断しました。",
     "network": "PCのネットワークが変わったため、切断しました。",
@@ -391,7 +391,7 @@ input.otp {
     "wait-timeout": "PCで、接続の待ち時間が過ぎたため、Launch-0が閉じられました。",
     "unreachable": "PCに届きません。PCでLaunch-0が閉じられたか、PCまたはiPhoneのTailscaleがオフになっている可能性があります。",
     "approval-timeout": "PCで許可されなかったため、時間切れになりました。",
-    "lost": "通信が一定時間（約30分）途切れたため、切断しました。PCやiPhoneのTailscaleがオンか、電波の状態を確認してください。",
+    "lost": "通信が一定時間（約60分）途切れたため、切断しました。PCやiPhoneのTailscaleがオンか、電波の状態を確認してください。",
     "identity": "この端末を、PCと同じアカウントの端末と確認できなくなったため、切断しました。",
     "tailscale-down": "PCのTailscaleが止まったため、切断しました。",
     "error": "PC側に問題が起きたため、切断しました。",
@@ -631,6 +631,7 @@ input.otp {
         if (j.away && !away) awayOn(j.away.kind, j.away.ago || 0);
         else if (!j.away && away) awayOff();
         if (j.locked && !locked) lockOn(j.lockWhy); else if (!j.locked && locked) lockOff();
+        syncWarn(j.warn);
       }
     }, function () { /* 一時的に届かないだけ。サーバー側の判定に任せる */ });
   }
@@ -653,7 +654,7 @@ input.otp {
   function markOk() {
     lastOkAt = Date.now();
     if (lostSince) { lostSince = 0; renderLock(); }
-    if (lostShown) { lostShown = false; if (bannerKind === "lost") hideBanner(); }
+    if (lostShown) { lostShown = false; renderBanner(); }
   }
   function withTimeout(p, ms) {
     return Promise.race([p, new Promise(function (resolve, reject) { setTimeout(function () { reject(new Error("timeout")); }, ms); })]);
@@ -664,11 +665,8 @@ input.otp {
     if (!snap) { if (sid && silent > PRE_LOST_MS) probe(true); return; }
     if (away) return; // PCがスリープ・ロック中は、別の表示（下の awayOn）で時間を数える
     if (silent > LOST_MS) { probe(); return; }
-    if (silent > STALE_MS && (!lostShown || bannerKind === "lost")) {
-      lostShown = true;
-      // 3分：お知らせ／5分：注意（自動で切断するまでのカウントダウン付き。15分を超えると、戻ったときにLaunch-passが必要）
-      showBanner(silent > CAUTION_MS ? "注意：通信が途切れています。あと" + fmtMS(LOST_MS - silent) + "で自動的に切断します。" : "通信が途切れています…", false, "lost");
-    }
+    // 3分：お知らせ／5分：注意（文面は renderBanner が作る）
+    if (silent > STALE_MS) { lostShown = true; renderBanner(); }
   }
   function probe(pre) {
     if (probing) return;
@@ -692,12 +690,12 @@ input.otp {
       case "state": if (snap && m.state) { snap.states = m.state; if (!ended) renderGrid(); } break;
       case "tapres": onTapResult(m); break;
       case "exec": execBusy = !!m.busy; execMulti = !!m.multi; applyExec(); break;
-      case "warn": showWarn(m); break;
-      case "extended": hideBanner(); idleCaution = null; break;
+      case "warn": maxWarnAt = Date.now() + (Number(m.secs) || 0) * 1000; renderBanner(); updateLockCount(); break;
+      case "extended": maxWarnAt = 0; idleCaution = null; renderBanner(); updateLockCount(); break;
       case "locked": lockOn(m.why, m.passLeft); break;
       case "unlocked": lockOff(); break;
       case "idle-caution": idleCaution = { phase: m.phase, at: Date.now() + (Number(m.secs) || 0) * 1000 }; renderLock(); uiTick(); break;
-      case "caution-end": idleCaution = null; if (bannerKind === "idle") hideBanner(); renderLock(); break;
+      case "caution-end": idleCaution = null; renderBanner(); renderLock(); break;
       case "pcaway": awayOn(m.kind, 0, m); break;
       case "pcback": awayOff(); if (m.locked) lockOn(m.lockWhy, m.passLeft); break;
       case "bye": finish(m.reason || "closed", true); break;
@@ -755,8 +753,7 @@ input.otp {
     if (paused && !on) op.className += " paused";
     if (!paused && on) op.className = op.className.replace(/\s*\bpaused\b/g, "");
     $("pauseDot").className = paused ? "on" : "";
-    if (paused) showBanner("PC側で一時停止中です。再開されるまで操作できません。", false, "paused");
-    else if (bannerKind === "paused") hideBanner();
+    renderBanner();
   }
 
   function gridSpec() {
@@ -1205,6 +1202,7 @@ input.otp {
   var lostSince = 0;        // PCに届かなくなった時刻（15秒以上、応答がないとき。PCのスリープの通知が届かなかった場合も、ここに入る）
   var UNREACH_MS = 15000;
   var idleCaution = null;   // { phase: "pass"|"cut", at }       at はスマホの時計での締め切り
+  var maxWarnAt = 0;        // 最大の接続時間の締め切り（警告が出ている間だけ。0は警告なし）
   var awayToastedNotice = false;
   var LOCK_WHY = {
     idle: "しばらく操作がなかったため、ロックされました。",
@@ -1221,12 +1219,12 @@ input.otp {
     locked = true; lockWhy = why || lockWhy || "idle";
     if (typeof left === "number") passLeft = left;
     passBuf = ""; drawDots(); setPassMsg("", false);
-    hideBanner(); renderLock();
+    renderBanner(); renderLock();
   }
   function lockOff() {
     locked = false; lockWhy = ""; passBuf = ""; idleCaution = null;
-    if (bannerKind === "idle") hideBanner();
     renderLock();
+    renderBanner();
   }
   function awayOn(kind, agoSec, m) {
     if (m) { // PCから送られた時間割（秒）
@@ -1255,7 +1253,7 @@ input.otp {
     renderLock();
     connect();
   }
-  function awayOff() { if (!away) return; away = null; renderLock(); }
+  function awayOff() { if (!away) return; away = null; renderLock(); renderBanner(); }
   function renderLock() {
     var layer = $("lockLayer");
     if (!layer) return;
@@ -1286,12 +1284,20 @@ input.otp {
     if (!el) return;
     var txt = "", note = false;
     if (otherTab) { /* 時間のお知らせは出さない */ }
-    else if (away || (lostSince && !locked)) {
-      var e = (Date.now() - (away ? away.since : lostSince)) / 1000;
+    else if (!away && lostSince && !locked) {
+      var el0 = (Date.now() - lostSince) / 1000, left = lostDeadline() - Date.now();
+      if (el0 >= AWAY_CAUTION_S) txt = left > 0 ? "注意：あと" + fmtMS(left) + "で自動的に切断します。" + (el0 >= AWAY_LOCK_S ? "（つながったあとは、Launch-passが必要です）" : "（15分を超えると、Launch-passが必要です）") : "注意：PCでは、すでに切断されている可能性があります。";
+      else if (el0 >= AWAY_NOTICE_S) { txt = "お知らせ：PCがまだ戻りません。（" + Math.floor(el0 / 60) + "分経過）"; note = true; }
+    }
+    else if (away) {
+      var e = (Date.now() - away.since) / 1000;
       if (e >= AWAY_CAUTION_S) txt = "注意：あと" + fmtMS((AWAY_LIMIT_S - e) * 1000) + "で自動的に切断します。" + (e >= AWAY_LOCK_S ? "（PCが戻ったあとは、Launch-passが必要です）" : "（15分を超えると、PCが戻ったときにLaunch-passが必要です）");
       else if (e >= AWAY_NOTICE_S) { txt = "お知らせ：PCがまだ戻りません。（" + Math.floor(e / 60) + "分経過）"; note = true; }
-    } else if (locked && idleCaution && idleCaution.phase === "cut") {
-      txt = "注意：あと" + fmtMS(idleCaution.at - Date.now()) + "で自動的に切断します。";
+    } else if (locked) {
+      // ロック中は、無操作の切断と最大の接続時間のうち、早いほうを出す
+      var idleAt = idleCaution && idleCaution.phase === "cut" ? idleCaution.at : 0;
+      if (maxWarnAt && (!idleAt || maxWarnAt < idleAt)) txt = "注意：最大の接続時間まで、あと" + fmtMS(maxWarnAt - Date.now()) + "で自動的に切断します。";
+      else if (idleAt) txt = "注意：あと" + fmtMS(idleAt - Date.now()) + "で自動的に切断します。";
     }
     el.textContent = txt;
     el.className = txt ? (note ? "on note" : "on") : "";
@@ -1342,13 +1348,7 @@ input.otp {
       if (e >= AWAY_NOTICE_S && !awayToastedNotice) { awayToastedNotice = true; toast("PCがまだ戻りません"); }
     }
     if (away || locked || lostSince) updateLockCount();
-    if (idleCaution && idleCaution.phase === "pass" && !locked && !away) {
-      var left = idleCaution.at - Date.now();
-      var idleTxt = "注意：しばらく操作がありません。あと" + fmtMS(left) + "でボタンがロックされ、Launch-passが必要になります。";
-      var bn = $("banner");
-      if (bannerKind === "idle" && bn.firstChild && bn.firstChild.nodeType === 3) bn.firstChild.nodeValue = idleTxt; // 続けるボタンを作り直さない（押した瞬間に消えないように）
-      else showBanner(idleTxt, true, "idle");
-    }
+    renderBanner();
     watchdog();
   }
 
@@ -1360,15 +1360,42 @@ input.otp {
     if (withExtend) {
       var btn = document.createElement("button");
       btn.textContent = "続ける";
-      btn.addEventListener("click", function () { idleCaution = null; post("/api/extend", {}).then(hideBanner, hideBanner); });
+      btn.addEventListener("click", function () { idleCaution = null; maxWarnAt = 0; hideBanner(); post("/api/extend", {}).then(renderBanner, renderBanner); });
       b.appendChild(btn);
     }
     b.className = "on";
   }
   function hideBanner() { $("banner").className = ""; bannerKind = ""; }
-  function showWarn(m) {
-    var what = "最大の接続時間に近づいています";
-    showBanner(what + "。まもなく自動で切断します。", true, "warn");
+  // このまま何も起きなければ、PCが切断する時刻（スマホが分かる範囲で、いちばん早いもの）
+  function lostDeadline() {
+    var at = (lostSince || lastOkAt) + LOST_MS;
+    if (secInfo && secInfo.idleLeft > 0) at = Math.min(at, secInfoAt + secInfo.idleLeft * 1000);
+    if (secInfo && secInfo.maxLeft > 0) at = Math.min(at, secInfoAt + secInfo.maxLeft * 1000);
+    return at;
+  }
+  // 上の帯は、ここだけで決める。優先順：最大の接続時間 ＞ 無操作 ＞ 通信の途切れ ＞ 一時停止
+  function renderBanner() {
+    var text = "", btn = false, kind = "", t = Date.now();
+    if (!ended && !locked && !away && !otherTab && !lostSince) { // 画面を覆う表示が出ている間は、帯を重ねない
+      if (maxWarnAt > t) { kind = "warn"; btn = true; text = "注意：最大の接続時間まで、あと" + fmtMS(maxWarnAt - t) + "で自動的に切断します。"; }
+      else if (idleCaution && idleCaution.phase === "pass") { kind = "idle"; btn = true; text = "注意：しばらく操作がありません。あと" + fmtMS(idleCaution.at - t) + "でボタンがロックされ、Launch-passが必要になります。"; }
+      else if (lostShown) { kind = "lost"; text = t - lastOkAt > CAUTION_MS ? "注意：通信が途切れています。あと" + fmtMS(lostDeadline() - t) + "で自動的に切断します。" : "通信が途切れています…"; }
+      else if (paused) { kind = "paused"; text = "PC側で一時停止中です。再開されるまで操作できません。"; }
+    }
+    if (!kind) { if (bannerKind) hideBanner(); return; }
+    var bn = $("banner");
+    // 同じ種類なら文字だけ書き換える（「続ける」を作り直すと、押した瞬間に消えることがある）
+    if (bannerKind === kind && bn.firstChild && bn.firstChild.nodeType === 3) { bn.firstChild.nodeValue = text; bn.className = "on"; }
+    else showBanner(text, btn, kind);
+  }
+  // 定期の通信の返事から、警告の状態を合わせる（画面が消えていて、お知らせを受け取れなかったときのため）
+  function syncWarn(w) {
+    if (!w) return;
+    var t = Date.now();
+    maxWarnAt = w.max > 0 ? t + w.max * 1000 : 0;
+    idleCaution = w.idleLock > 0 ? { phase: "pass", at: t + w.idleLock * 1000 } : w.idleCut > 0 ? { phase: "cut", at: t + w.idleCut * 1000 } : null;
+    renderBanner();
+    updateLockCount();
   }
 
   function showEnd(title, text) {
@@ -1389,7 +1416,7 @@ input.otp {
     // 画面に出ていたボタンの情報は、すべて消す（切断後に操作できない・内容が残らない）
     endPress(false); hideNameTip();
     snap = null; sid = ""; pendingTaps = {}; execBusy = false; execMulti = false; secInfo = null;
-    locked = false; away = null; lostSince = 0; otherTab = false; idleCaution = null; passBuf = "";
+    locked = false; away = null; lostSince = 0; otherTab = false; idleCaution = null; maxWarnAt = 0; passBuf = "";
     $("grid").innerHTML = ""; $("pageList").innerHTML = "";
     storeDel("lk_sid");
     try { history.replaceState(null, "", "/"); } catch (e) { /* 無視 */ }
