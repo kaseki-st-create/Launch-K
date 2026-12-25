@@ -3302,6 +3302,7 @@ ipcMain.on("remote:pushState", (event, state) => {
   if (!isLaunch0Sender(event) || !remote || !state || typeof state !== "object") return;
   const pick = (v) => (v === true ? true : v === false ? false : null);
   const out = { speaker: pick(state.speaker), mic: pick(state.mic) };
+  if (typeof state.timer === "boolean") out.timer = state.timer; // タイマー画面が開いているか（スマホのタイマーのボタンを暗くする）
   // サウンドボタンごとの状態（"snd:ボタンID"）と、マイクボタンごとの状態（"mic:ボタンID"）→ サウンドは true/false、マイクは true/false か決まった文字。キーの形と個数を確かめてから通す
   let n = 0;
   for (const k of Object.keys(state)) {

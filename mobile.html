@@ -313,6 +313,7 @@ input.otp {
   "use strict";
   var VERSION = "__LAUNCHK_VERSION__";
   var PING_MS = 4000;
+  var PING_LIMIT_MS = 6000, FAST_PING_AFTER_MS = 6000, STREAM_SILENT_MS = 12000, TAP_ACK_MS = 10000;
   var TAP_TIMEOUT_MS = 130000; // マルチ操作など、長い操作の完了を待つ上限（PC側の上限120秒＋余裕）
   // 画面の並び（変更不可）：縦画面＝3列×6行、横画面＝6列×3行
   var PORTRAIT = { cols: 3, rows: 6 };
@@ -459,6 +460,7 @@ input.otp {
       if (isBusyNow()) { toast("動作が完了するまで切断できません"); return; }
       post("/api/bye", {}).then(function (j) {
         if (j && j.error === "busy") { execBusy = true; applyExec(); toast("動作が完了するまで切断できません"); return; } // PC側で実行中だった
+        if (j && j.error === "retry") { toast("切断できませんでした。もう一度お試しください"); return; }
         finish("user-phone");
       }, function () { finish("user-phone"); });
     });
@@ -502,7 +504,7 @@ input.otp {
     withTimeout(post("/api/probe", { k: TICKET || K }), 6000).then(function (j) {
       probeBusy = false;
       if (ended || sid || $("otpGo").disabled) return;
-      if (j && j.ok) { probeFailCount = 0; return; }
+      if (j && (j.ok || j.error === "retry")) { probeFailCount = 0; return; }
       var err = j && j.error;
       if (err === "token") { stopOtpProbe(); showEnd("QRコードの有効期限が切れました", "PCのQRコードは45秒ごとに新しくなります。もう一度、PCに表示されているQRコードを読み取ってください。"); return; }
       if (err === "busy") { stopOtpProbe(); showEnd("使用中です", "すでに別の端末が接続中です。PCの表示を確認してください。"); return; }
@@ -534,11 +536,15 @@ input.otp {
   }
 
   // ---------- 通信 ----------
-  function post(path, body) {
+  // limitMs：返事がこれだけ来なければ打ち切る（固まった通信が残ると、新しい通信まで待たされることがある）
+  function post(path, body, limitMs) {
     var headers = { "Content-Type": "application/json" };
     if (sid) headers["X-Sid"] = sid;
     headers["X-Tab"] = TAB;
-    return fetch(path, { method: "POST", headers: headers, body: JSON.stringify(body || {}), cache: "no-store" }).then(function (r) {
+    var opt = { method: "POST", headers: headers, body: JSON.stringify(body || {}), cache: "no-store" }, killer = null;
+    if (limitMs && typeof AbortController === "function") { var ac = new AbortController(); opt.signal = ac.signal; killer = setTimeout(function () { ac.abort(); }, limitMs); }
+    return fetch(path, opt).then(function (r) {
+      clearTimeout(killer);
       return r.json().then(function (j) {
         j.__status = r.status;
         if (r.status === 409 && j.error === "othertab") othertabOn(); // 別のタブが開かれた：このタブは通信を止める
@@ -567,6 +573,7 @@ input.otp {
       if (err === "otp") setText("otpMsg", "パスワードが違います（あと" + j.left + "回）。PCに表示されている最新のものを入力してください");
       else if (err === "locked") { stopOtpProbe(); showEnd("入力を3回間違えました", "安全のため、PCのQRコードとパスワードを作り直しました。QRコードをもう一度読み取ってください。"); }
       else if (err === "busy") { stopOtpProbe(); showEnd("使用中です", "すでに別の端末が接続中か、PCが接続を待っていません。"); }
+      else if (err === "retry") setText("otpMsg", "PCの確認に時間がかかっています。少し待ってから、もう一度お試しください");
       else if (err === "rate") setText("otpMsg", "試行回数が多すぎます。少し待ってからやり直してください");
       else if (err === "token") { stopOtpProbe(); showEnd("QRコードの有効期限が切れました", "PCのQRコードは45秒ごとに新しくなります。もう一度、PCに表示されているQRコードを読み取ってください。"); }
       else setText("otpMsg", "接続できませんでした");
@@ -590,6 +597,7 @@ input.otp {
 
   function openStream() {
     if (es) { try { es.close(); } catch (e) { /* 無視 */ } es = null; }
+    lastEventAt = Date.now();
     if (typeof EventSource === "undefined") { showEnd("このブラウザでは使えません", "Safariの最新版でお試しください。"); return; }
     es = new EventSource("/api/events?sid=" + encodeURIComponent(sid) + "&tab=" + encodeURIComponent(TAB));
     es.onopen = function () { lastEventAt = Date.now(); markOk(); setNet(false); };
@@ -622,9 +630,14 @@ input.otp {
     el.className = on ? "on" : "";
   }
 
+  var pingNo = 0, pingSeen = 0, lastPingAt = 0;
   function sendPing() {
     if (ended || !sid || otherTab) return;
-    post("/api/ping", { hidden: document.hidden }).then(function (j) {
+    var no = ++pingNo;
+    lastPingAt = Date.now();
+    post("/api/ping", { hidden: document.hidden }, PING_LIMIT_MS).then(function (j) {
+      if (ended || otherTab || no < pingSeen) return; // あとから送った確認の返事を先に受けていたら、古い返事は使わない
+      pingSeen = no;
       if (j && (j.__status === 401 || j.__status === 403)) finish(j.reason || "session");
       else if (j && j.ok) {
         markOk(); paused = !!j.paused; applyPaused();
@@ -632,6 +645,8 @@ input.otp {
         else if (!j.away && away) awayOff();
         if (j.locked && !locked) lockOn(j.lockWhy); else if (!j.locked && locked) lockOff();
         syncWarn(j.warn);
+        syncExec(j.exec, j.results);
+        if (j.state === "active" && !snap && Date.now() - lastEventAt > 2000) openStream(); // 許可されたのに、操作画面の情報が届いていない
       }
     }, function () { /* 一時的に届かないだけ。サーバー側の判定に任せる */ });
   }
@@ -675,6 +690,7 @@ input.otp {
     withTimeout(post("/api/ping", { hidden: document.hidden }), 8000).then(function (j) {
       probing = false;
       if (j && j.ok) { markOk(); return; }
+      if (j && (j.__status === 503 || j.__status === 429)) return; // PCには届いている
       if (j && (j.__status === 401 || j.__status === 403)) { finish(j.reason || "session"); return; }
       finish(bad);
     }, function () { probing = false; finish(bad); });
@@ -721,7 +737,35 @@ input.otp {
     applyExec();
     // 再接続・再読み込みのときも、ロック中（Launch-pass待ち）／PCがスリープ・ロック中の状態を引き継ぐ
     if (m.away) awayOn(m.away.kind, m.away.ago || 0); else awayOff();
-    if (m.locked) lockOn(m.lockWhy, m.passLeft); else lockOff();
+    if (!m.locked) lockOff(); else if (!locked) lockOn(m.lockWhy, m.passLeft);
+  }
+
+  // 受け取り損ねた実行結果を反映する（点滅が残らないように）
+  function syncExec(x, results) {
+    (results || []).forEach(onTapResult);
+    if (!x) return;
+    var multi = !!x.multi;
+    for (var k in pendingTaps) if (Object.prototype.hasOwnProperty.call(pendingTaps, k) && pendingTaps[k].multi) multi = true;
+    execBusy = !!x.busy; execMulti = multi; applyExec();
+  }
+  // 通信が途切れたあと、早くつなぎ直す（1秒ごとに呼ぶ）
+  function reconnectTick() {
+    if (!sid || document.hidden) return;
+    var t = Date.now();
+    if (t - lastOkAt > FAST_PING_AFTER_MS && t - lastPingAt > 1500) sendPing();
+    if (t - lastEventAt > STREAM_SILENT_MS) openStream(); // PCは接続中なら5秒ごとに知らせを送るので、無音は切れている
+    // ボタンを押した通信に返事が無いまま：点滅を止める（自動で押し直すことはしない）
+    for (var k in pendingTaps) {
+      if (!Object.prototype.hasOwnProperty.call(pendingTaps, k)) continue;
+      var p = pendingTaps[k];
+      if (p.acked || t - p.at < TAP_ACK_MS) continue;
+      delete pendingTaps[k];
+      if (p.multi) execMulti = false;
+      var el = tileEl(p.id) || p.el;
+      el.className = el.className.replace(/\s*\brunning\b/g, "");
+      applyExec();
+      toast("PCに届いたか分かりません。PCを確認してください");
+    }
   }
 
   // ---------- 描画 ----------
@@ -1144,7 +1188,7 @@ input.otp {
     if (t.multi) execMulti = true;
     applyExec();
     post("/api/tap", { tile: t.id, seq: my }).then(function (j) {
-      if (j && j.ok) return;
+      if (j && j.ok) { if (pendingTaps[my]) pendingTaps[my].acked = true; return; }
       delete pendingTaps[my];
       if (t.multi) execMulti = false;
       if (j && (j.__status === 401 || j.__status === 403)) { finish(j.reason || "session"); return; }
@@ -1319,7 +1363,7 @@ input.otp {
   function submitPass() {
     var p = passBuf;
     passBusy = true; setPassMsg("確認しています…", false);
-    post("/api/unlock", { pass: p }).then(function (j) {
+    post("/api/unlock", { pass: p }, 8000).then(function (j) {
       passBusy = false; passBuf = ""; drawDots();
       if (j && j.ok) { setPassMsg("", false); lockOff(); hideBanner(); return; }
       if (j && j.ended) { setPassMsg("3回続けて間違えたため、切断します。", true); return; } // 切断の知らせは、PCから届く
@@ -1342,6 +1386,7 @@ input.otp {
       if (quiet > UNREACH_MS && !lostSince) { lostSince = lastOkAt; renderLock(); }
       else if (quiet <= UNREACH_MS && lostSince) { lostSince = 0; renderLock(); }
     }
+    reconnectTick();
     if (away) {
       var e = (Date.now() - away.since) / 1000;
       if (e >= AWAY_LIMIT_S) { var k = away.kind; try { post("/api/bye", {}); } catch (x) { /* 無視 */ } finish(k === "lock" ? "pc-lock" : "pc-sleep"); return; }

@@ -223,7 +223,11 @@ const has = (events, type) => events.some((e) => e.type === type);
   console.log("[v1.3.0：切断の理由・注意の出し直し・警告の再表示]");
   {
     R.resetPassState(); let ev = []; let c = await newConnection(rec, ev);
+    const proto = require("net").Server.prototype, listen = proto.listen; let listens = 0;
+    proto.listen = function (...a) { listens += 1; return listen.apply(this, a); };
     c.remote.shutdown("closed"); await sleep(200);
+    proto.listen = listen;
+    ok(listens === 0, "切断しても、待ち受けを開き直さない（ファイアウォールの確認を出さないため）");
     let r = await call(c.port, "POST", "/api/ping", {}, c.sid);
     ok(r.status === 401 && r.json.reason === "closed", "PCで閉じたあとでも、スマホに理由が届く");
     let dead = false; try { await call(c.port, "POST", "/api/ping", {}, "0".repeat(48)); } catch (e) { dead = true; }
@@ -248,6 +252,41 @@ const has = (events, type) => events.some((e) => e.type === type);
     r = await call(c.port, "POST", "/api/ping", {}, c.sid);
     ok(has(ev, "warn") && r.json.warn.max > 200 && r.json.warn.max <= 300, "最大時間の警告は5分前から出て、pingでも分かる");
     c.remote.shutdown("app-quit");
+  }
+  console.log("[v1.3.1：実行結果の受け直し・状態の引き継ぎ・一時的な確認失敗]");
+  {
+    R.resetPassState(); const ev = []; const c = await newConnection(rec, ev);
+    await call(c.port, "POST", "/api/tap", { tile: "t1", seq: 1 }, c.sid);
+    let r = await call(c.port, "POST", "/api/ping", {}, c.sid);
+    ok(r.json.exec && r.json.exec.busy === true && r.json.results.length === 0, "実行中は、pingの返事でも実行中と分かる");
+    c.remote.tapResult(1, true, "");
+    r = await call(c.port, "POST", "/api/ping", {}, c.sid);
+    ok(r.json.exec.busy === false && r.json.results.some((x) => x.seq === 1 && x.ok === true), "受け取り損ねた実行結果は、pingの返事で分かる");
+    c.remote.shutdown("app-quit");
+  }
+  {
+    R.resetPassState(); const ev = []; let flaky = false;
+    const orig = ts.peerFor;
+    ts.peerFor = async (a) => (flaky ? { ok: false, reason: "tailscale-down", transient: true } : orig(a));
+    const remote = R.createRemote({ mobileHtmlPath: path.join(__dirname, "..", "mobile.html"), appVersion: "test", tailscale: ts, forceIp: "127.0.0.1", remoteFilter: () => true, emit: (e) => ev.push(e), getPass: () => rec });
+    const st = await remote.start({ snapshot: { pages: [], states: { mic: false } }, allowedIds: ["t1"], multiIds: [], images: {} });
+    const a = await call(st.port, "POST", "/api/auth", { k: new URL(st.url).searchParams.get("k"), otp: st.otp });
+    flaky = true;
+    let r = await call(st.port, "POST", "/api/ping", {}, a.json.sid);
+    ok(r.status === 503 && r.json.error === "retry", "許可待ちの一時的な確認失敗は、拒否ではなく「やり直し」を返す");
+    ok(!ev.some((e) => e.type === "peer-rejected"), "一時的な失敗は、拒否の通知にしない");
+    flaky = false;
+    r = await call(st.port, "POST", "/api/ping", {}, a.json.sid);
+    ok(r.status === 200 && r.json.state === "pending", "確認が戻れば、そのまま許可を待てる");
+    remote.pushState({ mic: true }); remote.approve(true);
+    const first = await new Promise((resolve) => {
+      const q = http.request({ host: "127.0.0.1", port: st.port, path: `/api/events?sid=${a.json.sid}&tab=` }, (res) => {
+        let buf = ""; res.on("data", (d) => { buf += d; const m = /data: (.*)\n/.exec(buf); if (m) { res.destroy(); resolve(JSON.parse(m[1])); } });
+      });
+      q.end();
+    });
+    ok(first.type === "ready" && first.snapshot.states.mic === true, "つなぎ直しても、ボタンの状態は最新のまま");
+    remote.shutdown("app-quit"); ts.peerFor = orig;
   }
   console.log(`\n${pass} 件成功 / ${fail} 件失敗`);
   process.exit(fail ? 1 : 0);

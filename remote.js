@@ -46,6 +46,8 @@ const IDLE_LOCK_MS = 30 * 60 * 1000;    // 無操作：この時間を超える�
 const IDLE_LIMIT_MS = 60 * 60 * 1000;   // 無操作で自動切断（60分）
 const MAX_SESSION_MS = 3 * 60 * 60 * 1000; // 最大接続時間
 const WARN_BEFORE_MS = 5 * 60 * 1000;   // 最大接続時間の何ミリ秒前に警告するか
+const RESULT_KEEP_MS = 150 * 1000;       // 実行結果を覚えておく時間
+const RESULT_KEEP_COUNT = 30;           // 覚えておく件数
 const FAREWELL_MS = GAP_LIMIT_MS + 5 * 60 * 1000; // 切断の理由をスマホに返すためだけの窓口を、開いておく時間
 const HIDDEN_WARN_MS = NOTICE_MS;  // スマホの画面が裏に回ったまま、これを超えたらPC側にお知らせ（3分）
 const HIDDEN_LIMIT_MS = GAP_LIMIT_MS; // スマホの画面が裏に回ったまま、これを超えたら切断（60分）
@@ -170,6 +172,7 @@ function createRemote(opts) {
   // Launch-0を閉じるとサーバーも止まるため、その時つながっていなかったスマホには、理由が届かない。
   // そこで、同じ番地に「直前に接続していたスマホ（同じ接続番号・同じIPアドレス）へ、理由だけを返す」窓口を残す。
   // ページ・ボタンの一覧・操作は一切扱わない。理由を返したら、すぐ閉じる。
+  let lastStates = null;   // PCから最後に届いた、ボタンの状態
   let farewell = null;     // { server, timer }
   let farewellInfo = null; // { sid, ip, reason }
   function rememberFarewell(s, reason) {
@@ -183,10 +186,15 @@ function createRemote(opts) {
     try { f.server.close(); } catch (e) { /* 無視 */ }
     try { if (typeof f.server.closeAllConnections === "function") f.server.closeAllConnections(); } catch (e) { /* 無視 */ }
   }
-  function startFarewell(host, listenPort, info) {
+  // 待ち受けは開き直さず、いま使っているサーバーの応じ方だけを切り替える。
+  // （新しく待ち受けを始めると、Windowsファイアウォールの許可の規則がないPCでは、切断のたびに確認の画面が出ることがある）
+  function startFarewell(srv, info) {
     stopFarewell();
-    const f = { server: null, timer: null };
-    f.server = http.createServer((req, res) => {
+    const f = { server: srv, timer: null };
+    srv.removeAllListeners("request");
+    srv.removeAllListeners("error");
+    try { if (typeof srv.closeAllConnections === "function") srv.closeAllConnections(); } catch (e) { /* 無視 */ }
+    srv.on("request", (req, res) => {
       try {
         const q = new URL(req.url, "http://x").searchParams.get("sid");
         const sid = String(req.headers["x-sid"] || q || "");
@@ -196,13 +204,8 @@ function createRemote(opts) {
         if (farewell === f) { clearTimeout(f.timer); f.timer = setTimeout(stopFarewell, 5000); if (f.timer.unref) f.timer.unref(); }
       } catch (e) { try { req.socket.destroy(); } catch (e2) { /* 無視 */ } }
     });
-    f.server.on("error", () => { if (farewell === f) stopFarewell(); });
-    f.server.on("clientError", (err, socket) => { try { socket.destroy(); } catch (e) { /* 無視 */ } });
-    f.server.maxConnections = 8;
-    f.server.headersTimeout = 15000;
-    f.server.requestTimeout = 15000;
-    f.server.listen(listenPort, host);
-    f.server.unref();
+    srv.on("error", () => { if (farewell === f) stopFarewell(); });
+    srv.unref();
     f.timer = setTimeout(stopFarewell, FAREWELL_MS);
     if (f.timer.unref) f.timer.unref();
     farewell = f;
@@ -407,7 +410,7 @@ function createRemote(opts) {
       hiddenSince: 0, hiddenWarned: false, paused: false, stalled: false,
       tabId: "", needPass: false, lockWhy: "", away: null, cautioned: false, idlePhase: "", resumeGraceUntil: 0,
       seqLast: 0, lastTapAt: 0, tileLast: new Map(), tapTimes: [], attempts: [], abuse: 0,
-      page: 0, warned: { idle: false, max: false }, maxDeadline: 0,
+      page: 0, warned: { idle: false, max: false }, maxDeadline: 0, results: [],
     };
   }
   // スマホの「接続の安全」表示に渡す情報（PC名・経路の種類・自動切断までの残り秒）。アカウント名やIPアドレスは含めない。
@@ -421,9 +424,14 @@ function createRemote(opts) {
     };
   }
   // スマホに渡す「操作画面の最初の状態」（Launch-passが必要か・PCがスリープ/ロック中か）
+  function currentSnapshot() {
+    const snap = JSON.parse(snapshotJson);
+    if (lastStates) snap.states = lastStates;
+    return snap;
+  }
   function readyPayload(s) {
     return {
-      type: "ready", snapshot: JSON.parse(snapshotJson), paused: s.paused, page: s.page, seq: s.seqLast, mode, info: infoPayload(s), exec: { busy: exec.size > 0, multi: multiRunning() },
+      type: "ready", snapshot: currentSnapshot(), paused: s.paused, page: s.page, seq: s.seqLast, mode, info: infoPayload(s), exec: { busy: exec.size > 0, multi: multiRunning() },
       locked: !!s.needPass, lockWhy: s.lockWhy || "", away: s.away ? { kind: s.away.kind, ago: Math.max(0, Math.round((now() - s.away.since) / 1000)) } : null, passLeft: Math.max(0, PASS_MAX_FAILS - passState.fails),
     };
   }
@@ -477,7 +485,7 @@ function createRemote(opts) {
       server = null;
     }
     qrToken = ""; otp = ""; prevToken = ""; prevOtp = ""; prevUntil = 0; waitDeadline = 0; tickets.clear();
-    snapshotJson = ""; allowedIds = new Set(); multiIds = new Set(); imageMap = new Map();
+    snapshotJson = ""; lastStates = null; allowedIds = new Set(); multiIds = new Set(); imageMap = new Map();
     phase = "idle";
   }
 
@@ -543,8 +551,11 @@ function createRemote(opts) {
             // 確認が一時的にできないだけで、直近に確認済みの「接続中のスマホ」からの通信は通す（ほかの相手は今までどおり断る）
             r = { ok: true, key: cur.peerKey };
           } else if (!r.ok) {
-            if (!r.transient) reportRejected(addr, r.reason); // 一時的な不調は「知らない端末を拒否」の通知にしない
-            res.writeHead(403); res.end(); return;
+            if (!r.transient) { reportRejected(addr, r.reason); res.writeHead(403); res.end(); return; }
+            // 一時的な不調（Tailscaleの確認の時間切れなど）：何も実行せず、「少し待ってやり直して」と返す。
+            // 拒否（403）と同じ返事にすると、スマホが接続を終わらせてしまうため。「知らない端末を拒否」の通知もしない
+            if (req.method === "GET" && String(req.url).split("?")[0] === "/") return text(res, 503, "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><body style='font-family:sans-serif;padding:24px'><h3>確認に時間がかかっています</h3><p>少し待ってから、このページを再読み込みしてください。</p></body>", "text/html; charset=utf-8");
+            return json(res, 503, { ok: false, error: "retry" });
           } else if (session && addr === session.ip) {
             session.lastVerifiedAt = now();
           }
@@ -719,7 +730,7 @@ function createRemote(opts) {
         if (exec.size >= MAX_INFLIGHT) return json(res, 200, { ok: false, error: "busy", seq });
         s.tapTimes.push(t); s.lastTapAt = t; s.tileLast.set(tile, t);
         s.lastActivity = t; s.warned.idle = false;
-        exec.set(seq, { at: t, multi: isMulti });
+        exec.set(seq, { at: t, multi: isMulti, sid: s.sid });
         emit({ type: "tap", tileId: tile, seq });
         broadcastExec();
         return json(res, 200, { ok: true, seq });
@@ -739,7 +750,9 @@ function createRemote(opts) {
         // つながりが戻って、途切れ・裏に回っていた時間が注意の段階に入っていたら、PCの注意の表示を消す
         // （このとき無操作の注意も一緒に消えるので、まだ注意の時間内なら、次の定期チェックで出し直す）
         if (s.cautioned && !s.stalled && !s.hiddenSince) { s.cautioned = false; s.idlePhase = ""; emit({ type: "caution-end" }); }
-        return json(res, 200, { ok: true, paused: s.paused, state: s.state, locked: !!s.needPass, lockWhy: s.lockWhy || "", away: s.away ? { kind: s.away.kind, ago: Math.max(0, Math.round((now() - s.away.since) / 1000)) } : null, warn: s.state === "active" ? warnState(s) : null });
+        return json(res, 200, { ok: true, paused: s.paused, state: s.state, locked: !!s.needPass, lockWhy: s.lockWhy || "", away: s.away ? { kind: s.away.kind, ago: Math.max(0, Math.round((now() - s.away.since) / 1000)) } : null, warn: s.state === "active" ? warnState(s) : null,
+          exec: { busy: isBusy(), multi: multiRunning() },
+          results: s.results.filter((r) => now() - r.at < RESULT_KEEP_MS).map((r) => ({ seq: r.seq, ok: r.ok, msg: r.msg })) });
       });
     }
 
@@ -906,6 +919,7 @@ function createRemote(opts) {
     lastEnded = null;
     exec.clear(); lastExecSig = "false:false:0"; lastPeerCheck = 0; waitFails = 0; reqLog.clear();
     snapshotJson = JSON.stringify(args.snapshot || {});
+    lastStates = null;
     allowedIds = new Set(Array.isArray(args.allowedIds) ? args.allowedIds.filter((x) => SAFE_ID_RE.test(String(x))).map(String) : []);
     multiIds = new Set((Array.isArray(args.multiIds) ? args.multiIds : []).map(String).filter((x) => allowedIds.has(x)));
     imageMap = new Map();
@@ -1014,11 +1028,21 @@ function createRemote(opts) {
   }
   function tapResult(seq, ok, msg) {
     // 接続がすでに終わっていても、PCでの実行が終わったことは記録する（Launch-0を閉じてよいかの判断に使う）
+    const e = exec.get(seq);
     exec.delete(seq);
-    if (session) toPhone({ type: "tapres", seq, ok: !!ok, msg: typeof msg === "string" ? msg.slice(0, 120) : "" });
+    if (session) {
+      const result = { seq, ok: !!ok, msg: typeof msg === "string" ? msg.slice(0, 120) : "" };
+      // スマホが受け取り損ねても分かるように、この接続で実行した分の結果を、しばらく覚えておく
+      if (e && e.sid === session.sid) {
+        session.results = session.results.filter((r) => now() - r.at < RESULT_KEEP_MS).slice(-(RESULT_KEEP_COUNT - 1));
+        session.results.push(Object.assign({ at: now() }, result));
+      }
+      toPhone(Object.assign({ type: "tapres" }, result));
+    }
     broadcastExec();
   }
   function pushState(state) {
+    lastStates = state;
     if (!session || session.state !== "active") return;
     toPhone({ type: "state", state });
   }
@@ -1037,11 +1061,12 @@ function createRemote(opts) {
     if (session && session.sse) { sseWrite(session.sse, { type: "bye", reason: reason || "closed" }); try { session.sse.end(); } catch (e) { /* 無視 */ } }
     session = null;
     const info = reason === "app-quit" ? null : farewellInfo;
-    const at = server ? { host: ip, port } : null;
     farewellInfo = null;
+    const keep = info ? server : null; // 理由を返す必要があるときは、サーバーを閉じずに引き継ぐ
+    if (keep) server = null;
     stopServer();
     if (reason === "app-quit") stopFarewell();
-    else if (info && at) startFarewell(at.host, at.port, info);
+    else if (keep) startFarewell(keep, info);
   }
   function status() {
     return {
