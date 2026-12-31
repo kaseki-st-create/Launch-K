@@ -771,6 +771,8 @@ const gridEl = document.getElementById("grid");
 gridEl.addEventListener("dragover", (e) => e.preventDefault());
 gridEl.addEventListener("drop", (e) => {
   e.preventDefault();
+  // 余白へのドロップが「外部ファイルの追加」処理まで伝わらないようにする
+  if (dragSourceId) e.stopPropagation();
   if (!dragSourceId) return;
   const sourceId = dragSourceId;
   dragSourceId = null;
@@ -4676,7 +4678,7 @@ function renderSettingsPanel() {
   const linksSection = document.getElementById("linksSection");
   linksSection.innerHTML = `<div class="link-row" id="guideLink">📖 使い方</div><div class="link-row" id="homepageLink">🏠 かせき-Homepage</div><div class="link-row" id="updateLink">🔄 更新を確認</div><div class="link-row" id="updateLogLink">📝 更新ログを開く</div><div class="link-row" id="tosLink">📄 利用規約</div>`;
   document.getElementById("guideLink").addEventListener("click", () => window.api.openGuide());
-  document.getElementById("homepageLink").addEventListener("click", () => window.api.openExternal("https://kaseki-homepage.vercel.app/"));
+  document.getElementById("homepageLink").addEventListener("click", () => window.api.openExternal("https://kaseki-homepage.kaseki.workers.dev/"));
   document.getElementById("tosLink").addEventListener("click", renderTosPanel);
   // 更新の経過を書き残したログ（update.log）の場所を開く。更新がうまくいかないときの原因調べ用。
   document.getElementById("updateLogLink").addEventListener("click", async () => {
@@ -4900,7 +4902,7 @@ document.addEventListener("drop", async (e) => {
 
   if (dt.files && dt.files.length > 0) {
     const file = dt.files[0];
-    const filePath = file.path;
+    const filePath = window.api.getPathForFile(file);
     if (!filePath) { showToast("ファイルのパスを取得できませんでした"); return; }
     const guessedName = file.name.replace(/\.[^./\\]+$/, "").slice(0, 20) || "無題";
     // 音声ファイルは「サウンド」ボタンにする（「ファイル」ボタンには登録しない）。サウンドで再生できない形式の音声は登録しない。
